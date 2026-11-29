@@ -61,23 +61,81 @@ def _setup_logging() -> Path:
     return path
 
 
-def _plan_brands(store, now_local: datetime):
+def _epoch(iso) -> float | None:
+    """Epoch seconds from an ISO-8601 string (Z or offset), or None if unparseable."""
+    if not iso:
+        return None
+    try:
+        return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _last_ad_at_by_advertiser(lib_path: Path) -> dict:
+    """advertiser_id -> epoch secs of its NEWEST ad (latest video upload_date). The
+    planner tiers a brand weekly when its newest ad is recent, else monthly; without
+    this, every brand looked inactive and fell to the monthly tier. Empty if no library."""
+    out: dict = {}
+    if not lib_path.exists():
+        return out
+    try:
+        lib = json.loads(lib_path.read_text(encoding="utf-8"))
+    except Exception:
+        return out
+    for a in lib.get("advertisers", []):
+        aid = (a.get("advertiser") or {}).get("google_advertiser_id")
+        if not aid:
+            continue
+        newest = None
+        for v in a.get("videos", []):
+            ts = _epoch(v.get("upload_date"))
+            if ts is not None and (newest is None or ts > newest):
+                newest = ts
+        if newest is not None:
+            out[aid] = newest
+    return out
+
+
+def _plan_brands(store, now_local: datetime, lib_path: Path | None = None):
     """Due brands for tonight, newest-successful-scrape as the incremental cursor,
-    first-time scrapes capped. Returns a list of {name, transparency_url, advertiser_id}."""
+    first-time scrapes capped. last_ad_at comes from each brand's newest ad in the
+    library so active brands tier weekly (not everything monthly)."""
     import refresh_policy
     now_ts = now_local.timestamp()
+    last_ad = _last_ad_at_by_advertiser(lib_path) if lib_path else {}
     brands = []
     for row in store.list():
         if row.get("state") == "inactive":
             continue
-        brands.append({"advertiser_id": row.get("advertiser_id"),
+        aid = row.get("advertiser_id")
+        brands.append({"advertiser_id": aid,
                        "name": row.get("name"), "transparency_url": row.get("url"),
-                       "last_scraped_at": row.get("completed_at"), "last_ad_at": None})
+                       "last_scraped_at": row.get("completed_at"),
+                       "last_ad_at": last_ad.get(aid)})
     plan = refresh_policy.plan_run(brands, now_ts,
                                    budget_s=mini_config.NIGHTLY_BUDGET_SECONDS,
                                    per_creative_s=mini_config.PER_CREATIVE_SECONDS,
                                    max_new=mini_config.MAX_NEW_BRANDS_PER_RUN)
     return plan
+
+
+def _seed_store(store, lib_path: Path) -> dict:
+    """One-time, idempotent: register OUR already-scraped advertisers (from library.json)
+    into the store as COMPLETE with their snapshot time, so the nightly planner sees and
+    refreshes them. Safe to re-run -- advertisers already in the store are left untouched."""
+    if not lib_path.exists():
+        return {"seeded": 0, "reason": "no library.json"}
+    lib = json.loads(lib_path.read_text(encoding="utf-8"))
+    records = []
+    for a in lib.get("advertisers", []):
+        adv = a.get("advertiser") or {}
+        aid = adv.get("google_advertiser_id")
+        if not aid:
+            continue
+        records.append({"advertiser_id": aid, "name": adv.get("name") or aid,
+                        "completed_at": _epoch(a.get("snapshot_at"))})
+    added = store.seed_completed(records)
+    return {"seeded": added, "advertisers_in_library": len(records)}
 
 
 async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dict:
@@ -92,8 +150,10 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
               "suggestions": None, "published": None, "errors": []}
 
     # 1) PLAN
-    plan = _plan_brands(store, now_local)
+    plan = _plan_brands(store, now_local, lib_path)
     selected = plan.get("selected", [])
+    report["plan"] = {"selected": len(selected), "deferred": len(plan.get("deferred", [])),
+                      "estimated_seconds": plan.get("estimated_seconds")}
     log.info("plan: %d brand(s) due tonight, %d deferred (budget %ds, max_new %d)",
              len(selected), len(plan.get("deferred", [])), mini_config.NIGHTLY_BUDGET_SECONDS,
              mini_config.MAX_NEW_BRANDS_PER_RUN)
@@ -143,8 +203,12 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
         try:
             if _time.monotonic() < deadline and lib_path.exists():
                 fetch = landing_backfill.make_live_fetch(context)       # self-locks each fetch
-                report["backfill"] = await landing_backfill.backfill_once(lib_path, fetch, when=now_local, priority_video_ids=prio)
-                log.info("backfill: %s", report["backfill"])
+                # Backfill rate (ads per night) is configurable via TUBESPY_BACKFILL_MAX_PER_RUN
+                # (default 40); pass it explicitly so it can be raised later with Liel's OK.
+                report["backfill"] = await landing_backfill.backfill_once(
+                    lib_path, fetch, when=now_local, priority_video_ids=prio,
+                    max_per_run=mini_config.BACKFILL_MAX_PER_RUN)
+                log.info("backfill: rate=%d %s", mini_config.BACKFILL_MAX_PER_RUN, report["backfill"])
             if run_discovery and _time.monotonic() < deadline and lib_path.exists():
                 report["discovery"] = await _discover_and_screen(context, store, lib_path, prio, now_local)
                 log.info("discovery: %s", report["discovery"])
@@ -178,7 +242,22 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
     # 5) PUBLISH (full site to OUR preview; never Liel's live page)
     report["published"] = _publish(all_tab, item_states, now_local)
     log.info("published: %s", report["published"])
+
+    _log_step_summary(report)
     return report
+
+
+def _log_step_summary(report: dict) -> None:
+    """One log line per nightly step with its counts, so the record is complete even if
+    the final combined summary is truncated."""
+    def j(v):
+        return json.dumps(v, default=str) if v is not None else "skipped"
+    log.info("STEP plan        | %s", j(report.get("plan")))
+    log.info("STEP scrape      | scraped=%d %s", len(report.get("scraped") or []), j(report.get("scraped")))
+    log.info("STEP backfill    | %s", j(report.get("backfill")))
+    log.info("STEP discovery   | %s", j(report.get("discovery")))
+    log.info("STEP suggestions | %s", j(report.get("suggestions")))
+    log.info("STEP publish     | %s", j(report.get("published")))
 
 
 def _integrate_brand(brand: dict, now_local: datetime, lib_path: Path, store) -> dict:
@@ -320,10 +399,22 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Nightly Coolina library run (isolated).")
     parser.add_argument("--force", action="store_true", help="ignore the day/window gate (manual run)")
     parser.add_argument("--dry-run", action="store_true", help="plan only; no scraping or publishing")
+    parser.add_argument("--seed-store", action="store_true",
+                        help="one-time, idempotent: register our scraped advertisers (from "
+                             "library.json) into the store as complete, then exit")
     args = parser.parse_args()
     log_path = _setup_logging()
     now_local = _now_local()
     log.info("=== nightly start %s (%s) log=%s ===", now_local.isoformat(), mini_config.RUN_TZ, log_path)
+
+    if args.seed_store:
+        from add_brand import Store
+        store = Store(mini_config.STORE_PATH)
+        lib_path = mini_config.OUR_ROOT / "public" / "data" / "library.json"
+        result = _seed_store(store, lib_path)
+        log.info("seed-store: %s", result)
+        print(json.dumps(result))
+        return 0
 
     ok, reason = nightly.should_run(now_local)
     if not ok and not args.force:

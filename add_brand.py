@@ -103,6 +103,26 @@ class Store:
                 if not db.execute('SELECT 1 FROM item_state WHERE video_id=?',(video_id,)).fetchone():
                     try: self.set_item_state(video_id,'used')
                     except Invalid: pass
+    def seed_completed(self, records):
+        # Register already-scraped advertisers as COMPLETE (idempotent, non-destructive):
+        # insert a brand row ONLY when neither its advertiser_id nor its name is present,
+        # so a brand scraped elsewhere is adopted into this store and the nightly refreshes
+        # it. Each record: {'advertiser_id','name','completed_at' (epoch secs or None)}.
+        added=0
+        for r in records:
+            try: item=validate({'name':r.get('name') or '','url':'https://adstransparency.google.com/advertiser/'+str(r.get('advertiser_id') or '')})
+            except Invalid: continue
+            ts=r.get('completed_at')
+            with self.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('SELECT 1 FROM brands WHERE advertiser_id=?',(item['advertiser_id'],)).fetchone(): continue
+                if db.execute('SELECT 1 FROM brands WHERE lower(name)=lower(?)',(item['name'],)).fetchone(): continue
+                db.execute("INSERT INTO brands(advertiser_id,name,url,state,created_at,attempted_at,completed_at,message)"
+                           " VALUES(?,?,?,'complete',?,?,?,?)",
+                           (item['advertiser_id'],item['name'],item['url'],ts or time.time(),ts,ts,
+                            'Seeded from an existing scrape; included in weekly refreshes.'))
+                added+=1
+        return added
     def queue_weekly(self):
         with self.connect() as db:
             count=db.execute("UPDATE brands SET state='queued', message='' WHERE state IN ('complete','failed')").rowcount

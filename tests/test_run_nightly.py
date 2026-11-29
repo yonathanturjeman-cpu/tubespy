@@ -1,0 +1,69 @@
+"""Nightly planner + store seed: last_ad_at comes from each brand's newest ad in the
+library (so active brands tier weekly, not everything monthly), and the one-time seed
+registers our already-scraped advertisers into the store as complete."""
+import json
+from datetime import datetime, timezone
+
+import run_nightly as R
+import refresh_policy
+
+
+def _library(tmp_path, advertisers):
+    lib = tmp_path / "library.json"
+    lib.write_text(json.dumps({"schema_version": 2, "advertisers": advertisers}), encoding="utf-8")
+    return lib
+
+
+NOW = datetime(2026, 11, 29, tzinfo=timezone.utc)
+
+
+def test_last_ad_at_by_advertiser_takes_the_newest_upload(tmp_path):
+    lib = _library(tmp_path, [
+        {"advertiser": {"google_advertiser_id": "AR10000000001", "name": "Co"},
+         "videos": [{"video_id": "a", "upload_date": "2026-10-01T00:00:00Z"},
+                    {"video_id": "b", "upload_date": "2026-11-20T00:00:00Z"},   # newest
+                    {"video_id": "c", "upload_date": "2026-09-05T00:00:00Z"}]}])
+    got = R._last_ad_at_by_advertiser(lib)
+    assert got == {"AR10000000001": R._epoch("2026-11-20T00:00:00Z")}
+
+
+def test_plan_brands_tiers_active_brand_weekly_not_monthly(tmp_path):
+    from add_brand import Store
+    lib = _library(tmp_path, [
+        {"advertiser": {"google_advertiser_id": "AR10000000001", "name": "Active Co"},
+         "snapshot_at": "2026-09-01T00:00:00+00:00",
+         "videos": [{"video_id": "vvvvvvvvvvv", "upload_date": "2026-11-20T00:00:00Z"}]}])   # recent ad
+    store = Store(tmp_path / "q.sqlite")
+    R._seed_store(store, lib)                                  # registers Active Co complete @ snapshot
+    plan = R._plan_brands(store, NOW, lib)
+    selected = plan["selected"]
+    assert [b["advertiser_id"] for b in selected] == ["AR10000000001"]
+    b = selected[0]
+    assert b["last_ad_at"] == R._epoch("2026-11-20T00:00:00Z")      # the bug: this used to be None
+    assert refresh_policy.tier_for(b, NOW.timestamp()) == "weekly"  # active -> weekly, not monthly
+
+
+def test_plan_brands_without_recent_ad_is_monthly(tmp_path):
+    from add_brand import Store
+    lib = _library(tmp_path, [
+        {"advertiser": {"google_advertiser_id": "AR10000000002", "name": "Stale Co"},
+         "snapshot_at": "2026-09-01T00:00:00+00:00",
+         "videos": [{"video_id": "zzzzzzzzzzz", "upload_date": "2026-06-01T00:00:00Z"}]}])   # old ad
+    store = Store(tmp_path / "q.sqlite")
+    R._seed_store(store, lib)
+    plan = R._plan_brands(store, NOW, lib)
+    b = plan["selected"][0]
+    assert refresh_policy.tier_for(b, NOW.timestamp()) == "monthly"  # newest ad > 30d -> monthly
+
+
+def test_seed_store_from_library_is_idempotent(tmp_path):
+    from add_brand import Store
+    lib = _library(tmp_path, [
+        {"advertiser": {"google_advertiser_id": "AR10000000003", "name": "Seed Co"},
+         "snapshot_at": "2026-09-01T00:00:00+00:00", "videos": []}])
+    store = Store(tmp_path / "q.sqlite")
+    assert R._seed_store(store, lib) == {"seeded": 1, "advertisers_in_library": 1}
+    row = next(r for r in store.list() if r["advertiser_id"] == "AR10000000003")
+    assert row["state"] == "complete"
+    assert row["completed_at"] == R._epoch("2026-09-01T00:00:00+00:00")
+    assert R._seed_store(store, lib)["seeded"] == 0            # re-run adds nothing

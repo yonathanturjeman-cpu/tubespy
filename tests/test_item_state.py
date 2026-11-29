@@ -35,6 +35,18 @@ def test_seed_used_is_idempotent_and_non_destructive(tmp_path):
     assert store.item_states() == {VID: "not_relevant"}
 
 
+def test_seed_completed_registers_complete_and_is_idempotent(tmp_path):
+    store = Store(tmp_path / "q.sqlite")
+    recs = [{"advertiser_id": "AR12345678901", "name": "Brand One", "completed_at": 1700000000.0}]
+    assert store.seed_completed(recs) == 1
+    row = next(r for r in store.list() if r["advertiser_id"] == "AR12345678901")
+    assert row["state"] == "complete" and row["completed_at"] == 1700000000.0
+    assert store.seed_completed(recs) == 0                      # idempotent: no re-insert
+    assert store.seed_completed([{"advertiser_id": "notanid", "name": "X"}]) == 0  # bad id skipped, not fatal
+    # a different advertiser with a name that already exists is not duplicated
+    assert store.seed_completed([{"advertiser_id": "AR99999999999", "name": "brand one"}]) == 0
+
+
 def test_suggested_history_is_durable_and_add_only(tmp_path):
     db = tmp_path / "q.sqlite"
     store = Store(db)
