@@ -42,6 +42,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS submissions (visitor TEXT NOT NULL, at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS item_state (video_id TEXT PRIMARY KEY, state TEXT NOT NULL, at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS suggested_history (video_id TEXT PRIMARY KEY, at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS discovery_queue (
+              advertiser_id TEXT PRIMARY KEY, source_domain TEXT, priority INTEGER NOT NULL DEFAULT 0,
+              reason TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, at REAL NOT NULL);
             ''')
     def connect(self):
         db=sqlite3.connect(self.path, timeout=30); db.row_factory=sqlite3.Row
@@ -123,6 +126,46 @@ class Store:
                             'Seeded from an existing scrape; included in weekly refreshes.'))
                 added+=1
         return added
+    def queue_discovery(self, records, attempted=False):
+        # Keep discovery candidates to (re)check on a later night, so none is lost to the
+        # per-night probe limit and a failed Google check is retried. Each record:
+        # {advertiser_id, source_domain, priority, reason}. attempted=True (a check that
+        # failed) bumps the attempt count; attempted=False (never reached, e.g. over the
+        # nightly limit) leaves it, so an unchecked candidate never "gives up".
+        now=time.time(); inc=1 if attempted else 0; n=0
+        with self.connect() as db:
+            for r in records:
+                aid=r.get('advertiser_id')
+                if not aid: continue
+                db.execute(
+                    "INSERT INTO discovery_queue(advertiser_id,source_domain,priority,reason,attempts,at)"
+                    " VALUES(?,?,?,?,?,?)"
+                    " ON CONFLICT(advertiser_id) DO UPDATE SET source_domain=excluded.source_domain,"
+                    " priority=excluded.priority, reason=excluded.reason,"
+                    " attempts=discovery_queue.attempts+?, at=excluded.at",
+                    (aid, r.get('source_domain'), 1 if r.get('priority') else 0, r.get('reason') or '', inc, now, inc))
+                n+=1
+        return n
+    def pending_discovery(self, max_attempts=None):
+        # Candidates waiting for a (re)check, highest priority and longest-waiting first.
+        # max_attempts drops those that have failed too many times (given up on).
+        where = "" if max_attempts is None else " WHERE attempts < ?"
+        args = () if max_attempts is None else (max_attempts,)
+        with self.connect() as db:
+            rows=db.execute("SELECT advertiser_id,source_domain,priority,reason,attempts FROM discovery_queue"
+                            + where + " ORDER BY priority DESC, at", args).fetchall()
+        return [dict(r) for r in rows]
+    def dequeue_discovery(self, advertiser_ids):
+        with self.connect() as db:
+            db.executemany("DELETE FROM discovery_queue WHERE advertiser_id=?",[(a,) for a in advertiser_ids if a])
+    def prune_exhausted_discovery(self, max_attempts):
+        # Remove candidates that have failed their check max_attempts times; returns the
+        # removed ids so the night can log that we gave up on them.
+        with self.connect() as db:
+            ids=[r['advertiser_id'] for r in db.execute(
+                "SELECT advertiser_id FROM discovery_queue WHERE attempts>=?",(max_attempts,))]
+            db.execute("DELETE FROM discovery_queue WHERE attempts>=?",(max_attempts,))
+        return ids
     def queue_weekly(self):
         with self.connect() as db:
             count=db.execute("UPDATE brands SET state='queued', message='' WHERE state IN ('complete','failed')").rowcount

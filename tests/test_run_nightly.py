@@ -56,6 +56,21 @@ def test_plan_brands_without_recent_ad_is_monthly(tmp_path):
     assert refresh_policy.tier_for(b, NOW.timestamp()) == "monthly"  # newest ad > 30d -> monthly
 
 
+def test_merge_discovery_candidates_prefers_pending_dedupes_and_excludes():
+    pending = [{"advertiser_id": "ARwait", "source_domain": "w.com", "priority": 0}]
+    discovered = [("ARwait", "w2.com"),       # already pending -> kept once, pending's domain wins
+                  ("ARnew", "hot.com"),        # fresh, from a hot (priority) domain
+                  ("ARknown", "k.com"),        # already in the library -> excluded
+                  ("ARqueued", "q.com")]       # already queued to scrape -> excluded
+    out = R._merge_discovery_candidates(
+        pending, discovered, hot={"hot.com"},
+        known={"ARknown"}, in_scrape={"ARqueued"})
+    ids = [c["advertiser_id"] for c in out]
+    assert set(ids) == {"ARwait", "ARnew"}                 # known + queued excluded, deduped
+    assert out[0]["advertiser_id"] == "ARnew"              # priority (hot domain) first
+    assert next(c for c in out if c["advertiser_id"] == "ARwait")["source_domain"] == "w.com"
+
+
 def test_seed_store_from_library_is_idempotent(tmp_path):
     from add_brand import Store
     lib = _library(tmp_path, [

@@ -183,12 +183,16 @@ def screen_candidates(candidates: list[dict], probe_fn, classify_fn,
     """Screen candidate advertisers BEFORE any scrape. Pure: probe_fn(advertiser_id)
     -> {us_video_ads, days_since_active, samples:[{video_id,title,thumbnail_url}]} and
     classify_fn(name, samples) -> {english_count, languages, product_type, fit, reason}
-    are injected (live or stubbed). Returns {passed, skipped, considered, queued_order}.
+    are injected (live or stubbed). Returns {passed, skipped, retry, considered,
+    queued_order}.
 
     candidate dict: {advertiser_id, name, priority: bool, source_domain}.
 
-    SKIP reasons (English-only, per the owner's rule -- product type is NEVER a skip):
-    junk-domain, own-brand, giant-brand, under-min-ads, inactive, too-few-english.
+    SKIP reasons (permanent -- English-only, per the owner's rule, product type is NEVER
+    a skip): junk-domain, own-brand, giant-brand, under-min-ads, inactive, too-few-english.
+    RETRY (reason "check-failed"): the probe raised, or the ad count / recency was
+    unreadable, or the classifier raised -- the Google/Haiku check could not be completed,
+    so the candidate is kept to re-check on a later night, NOT rejected as under-min-ads.
     `junk` is the set of junk landing domains (junk_domains.find_junk_domains); a
     candidate reached through one is a free reject before any probe. Coolina fit is
     advisory: it only orders the queue (good fit first), it never excludes. Cheapest
@@ -197,13 +201,22 @@ def screen_candidates(candidates: list[dict], probe_fn, classify_fn,
     junk = junk or set()
     passed: list[dict] = []
     skipped: list[dict] = []
+    retry: list[dict] = []
 
-    def skip(cand: dict, reason: str, **extra) -> None:
+    def _row(cand: dict, reason: str, **extra) -> dict:
         row = {"advertiser_id": cand.get("advertiser_id"), "name": cand.get("name"),
                "priority": bool(cand.get("priority")), "source_domain": cand.get("source_domain"),
                "reason": reason}
         row.update(extra)
-        skipped.append(row)
+        return row
+
+    def skip(cand: dict, reason: str, **extra) -> None:
+        skipped.append(_row(cand, reason, **extra))
+
+    def recheck(cand: dict, reason: str, **extra) -> None:
+        # A check that COULDN'T be completed (Google didn't answer / unreadable), NOT a
+        # genuine rejection: keep the candidate to retry on a later night, never drop it.
+        retry.append(_row(cand, reason, **extra))
 
     for cand in _ordered(candidates):
         name = cand.get("name") or cand.get("advertiser_id") or ""
@@ -214,15 +227,20 @@ def screen_candidates(candidates: list[dict], probe_fn, classify_fn,
             skip(cand, "own-brand"); continue
         if is_giant_brand(name):
             skip(cand, "giant-brand"); continue
-        # (1) cheap ATC probe: size + recency
+        # (1) cheap ATC probe: size + recency. A FAILED probe (raised, or no readable
+        # ad count / recency) is a check failure to retry -- never "under 20 ads".
         try:
             probe = probe_fn(cand["advertiser_id"]) or {}
         except Exception as exc:
-            skip(cand, "probe-error", detail=f"{type(exc).__name__}: {exc}"); continue
+            recheck(cand, "check-failed", detail=f"{type(exc).__name__}: {exc}"); continue
         ads = probe.get("us_video_ads")
+        if ads is None:
+            recheck(cand, "check-failed", us_video_ads=None); continue   # count unreadable != under-min
         if not isinstance(ads, int) or ads < min_ads:
-            skip(cand, "under-min-ads", us_video_ads=ads); continue
+            skip(cand, "under-min-ads", us_video_ads=ads); continue       # a real, low count
         idle = probe.get("days_since_active")
+        if idle is None:
+            recheck(cand, "check-failed", days_since_active=None); continue  # recency unreadable != inactive
         if not isinstance(idle, int) or idle > max_idle_days:
             skip(cand, "inactive", days_since_active=idle); continue
         # (2) one cheap Haiku call on the survivors only
@@ -230,7 +248,7 @@ def screen_candidates(candidates: list[dict], probe_fn, classify_fn,
         try:
             verdict = classify_fn(name, samples) or {}
         except Exception as exc:
-            skip(cand, "screen-error", detail=f"{type(exc).__name__}: {exc}"); continue
+            recheck(cand, "check-failed", detail=f"{type(exc).__name__}: {exc}"); continue
         english_count = verdict.get("english_count")
         if not isinstance(english_count, int) or english_count < min_english:
             skip(cand, "too-few-english", english_count=english_count,
@@ -247,7 +265,7 @@ def screen_candidates(candidates: list[dict], probe_fn, classify_fn,
 
     # queue order: Used/Suggested source first, then good Coolina fit first (advisory)
     passed.sort(key=lambda p: (0 if p["priority"] else 1, 0 if p["fit"] else 1))
-    return {"passed": passed, "skipped": skipped, "considered": len(candidates),
+    return {"passed": passed, "skipped": skipped, "retry": retry, "considered": len(candidates),
             "queued_order": [p["advertiser_id"] for p in passed]}
 
 

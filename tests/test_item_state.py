@@ -56,3 +56,32 @@ def test_suggested_history_is_durable_and_add_only(tmp_path):
     assert store.suggested_history() == {"aaa", "bbb", "ccc"}
     # survives a restart (same sqlite file) -> history is not lost on redeploy
     assert Store(db).suggested_history() == {"aaa", "bbb", "ccc"}
+
+
+def test_discovery_queue_defers_overflow_and_retries_failed_checks(tmp_path):
+    store = Store(tmp_path / "q.sqlite")
+    # over-limit candidates are kept WITHOUT counting as an attempt
+    store.queue_discovery([{"advertiser_id": "AR1", "source_domain": "a.com", "priority": True},
+                           {"advertiser_id": "AR2", "source_domain": "b.com"}], attempted=False)
+    pend = {p["advertiser_id"]: p for p in store.pending_discovery()}
+    assert set(pend) == {"AR1", "AR2"} and pend["AR1"]["attempts"] == 0
+    assert pend["AR1"]["priority"] == 1                       # priority first in the ordering
+    assert [p["advertiser_id"] for p in store.pending_discovery()][0] == "AR1"
+    # a failed check bumps the attempt count
+    store.queue_discovery([{"advertiser_id": "AR2", "source_domain": "b.com", "reason": "check-failed"}],
+                          attempted=True)
+    assert {p["advertiser_id"]: p["attempts"] for p in store.pending_discovery()}["AR2"] == 1
+    # resolved candidates leave the queue
+    store.dequeue_discovery(["AR1"])
+    assert {p["advertiser_id"] for p in store.pending_discovery()} == {"AR2"}
+
+
+def test_discovery_queue_gives_up_after_max_attempts(tmp_path):
+    store = Store(tmp_path / "q.sqlite")
+    for _ in range(5):
+        store.queue_discovery([{"advertiser_id": "ARz", "source_domain": "z.com", "reason": "check-failed"}],
+                              attempted=True)
+    assert {p["advertiser_id"]: p["attempts"] for p in store.pending_discovery()}["ARz"] == 5
+    assert store.pending_discovery(max_attempts=5) == []     # over the give-up threshold -> not returned
+    assert store.prune_exhausted_discovery(5) == ["ARz"]     # and pruned from the table
+    assert store.pending_discovery() == []

@@ -75,6 +75,9 @@ MAX_RATE_LIMIT_HITS = int(os.environ.get("TUBESPY_MAX_429", "2"))
 # handful of advertisers checked per night (each probe is a live Google request). ---
 DISCOVERY_WEEKDAY = int(os.environ.get("TUBESPY_DISCOVERY_WEEKDAY", "2"))   # 0=Mon..6=Sun; 2=Wed
 DISCOVERY_MAX_CHECKED = int(os.environ.get("TUBESPY_DISCOVERY_MAX", "10"))  # advertisers probed/night
+# Candidates over the per-night limit, and ones whose Google check failed, are kept in
+# the store's discovery_queue and retried next run. Give up after this many failed checks.
+DISCOVERY_RETRY_MAX = int(os.environ.get("TUBESPY_DISCOVERY_RETRY_MAX", "5"))
 
 # --- Tiers: how often each class of brand is refreshed (days) ---
 TIER_CADENCE_DAYS = {"weekly": 7, "monthly": 30}

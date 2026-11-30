@@ -305,36 +305,63 @@ def _priority_ids(store) -> set:
     return ids
 
 
+def _merge_discovery_candidates(pending, discovered, hot, known, in_scrape) -> list[dict]:
+    """Merge candidates waiting in the store (over-limit or check-failed from prior
+    nights) with freshly snowballed ones, de-duped by advertiser_id, dropping any we
+    already hold or already have queued to scrape. Pending come first (they have waited);
+    priority (Used/Suggested source) is ordered first overall."""
+    by_id: dict = {}
+    for p in pending:
+        aid = p.get("advertiser_id")
+        if aid:
+            by_id[aid] = {"advertiser_id": aid, "name": aid,
+                          "source_domain": p.get("source_domain"), "priority": bool(p.get("priority"))}
+    for aid, domain in discovered:
+        by_id.setdefault(aid, {"advertiser_id": aid, "name": aid,
+                               "source_domain": domain, "priority": domain in hot})
+    skip = set(known) | set(in_scrape)
+    cands = [c for c in by_id.values() if c["advertiser_id"] not in skip]
+    cands.sort(key=lambda c: 0 if c["priority"] else 1)   # priority first; dict order is stable otherwise
+    return cands
+
+
 async def _discover_and_screen(context, store, lib_path, prio, now_local) -> dict:
     """Snowball our landing-domain seeds -> screen candidates -> queue the survivors
-    for a FUTURE night (we do not scrape them now). All Google requests self-lock."""
+    for a FUTURE night (we do not scrape them now). Candidates over the per-night probe
+    limit, and ones whose Google check failed, are kept in the store's discovery_queue
+    and retried on later nights instead of being lost. All Google requests self-lock."""
     import discovery, screening, own_brands, junk_domains
     library = json.loads(lib_path.read_text(encoding="utf-8"))
     junk = junk_domains.find_junk_domains(library.get("advertisers", []))
+    store.prune_exhausted_discovery(mini_config.DISCOVERY_RETRY_MAX)   # drop give-ups before planning
+    pending = store.pending_discovery(max_attempts=mini_config.DISCOVERY_RETRY_MAX)
     seeds = sorted({d for a in library.get("advertisers", []) for d in discovery.landing_domains(a)
                     if not own_brands.is_own_domain(d) and not junk_domains.is_junk(d, junk)})
-    if not seeds:
-        return {"seeds": 0, "queued": []}
-    page = await context.new_page()
+    if not seeds and not pending:
+        return {"seeds": 0, "pending": 0, "queued": []}
     lookup = {}
-    try:
-        for d in seeds:
-            lookup[d] = await discovery.advertisers_for_domain(page, d)   # self-locked
-    finally:
-        await page.close()
+    if seeds:
+        page = await context.new_page()
+        try:
+            for d in seeds:
+                lookup[d] = await discovery.advertisers_for_domain(page, d)   # self-locked
+        finally:
+            await page.close()
     known = {(a.get("advertiser") or {}).get("google_advertiser_id") for a in library.get("advertisers", [])}
     known.discard(None)
-    discovered = discovery.snowball_sources(seeds, known, lookup.get)
+    discovered = discovery.snowball_sources(seeds, known, lookup.get) if seeds else []
     hot = discovery.priority_domains(library, prio)
-    candidates = [{"advertiser_id": i, "name": i, "source_domain": d, "priority": d in hot} for i, d in discovered]
-    # cap how many advertisers we actually probe per night (each probe is a live
-    # Google request); priority (Used/Suggested) candidates first.
-    candidates.sort(key=lambda c: 0 if c["priority"] else 1)
+    in_scrape = {b.get("advertiser_id") for b in store.list()}
+    candidates = _merge_discovery_candidates(pending, discovered, hot, known, in_scrape)
+
     found_total = len(candidates)
-    candidates = candidates[:mini_config.DISCOVERY_MAX_CHECKED]
+    to_check = candidates[:mini_config.DISCOVERY_MAX_CHECKED]
+    overflow = candidates[mini_config.DISCOVERY_MAX_CHECKED:]
+    # over the per-night limit: keep for next run (NOT an attempt -- they were never checked)
+    store.queue_discovery([{**c, "reason": "over-limit"} for c in overflow], attempted=False)
 
     probes = {}
-    for c in candidates:
+    for c in to_check:
         pg = await context.new_page()
         try:
             probes[c["advertiser_id"]] = await screening.probe_advertiser(pg, c["advertiser_id"], now=now_local)
@@ -343,14 +370,52 @@ async def _discover_and_screen(context, store, lib_path, prio, now_local) -> dic
         except Exception as exc:
             if nightly.is_block_signal(f"{type(exc).__name__}: {exc}"):
                 raise nightly.NightBlocked(f"Google block during discovery probe: {exc}")
+            # otherwise leave this advertiser unprobed -> screen_candidates marks it check-failed
         finally:
             await pg.close()
-    screened = screening.screen_candidates(candidates, lambda a: probes.get(a, {}),
+    screened = screening.screen_candidates(to_check, lambda a: probes.get(a, {}),
                                            screening.classify_with_haiku, junk=junk)
-    queued = discovery.queue_new_advertisers(store, [p["advertiser_id"] for p in screened["passed"]],
+    passed_ids = [p["advertiser_id"] for p in screened["passed"]]
+    queued = discovery.queue_new_advertisers(store, passed_ids,
                                              name_fn=lambda a: next((p.get("name") for p in screened["passed"] if p["advertiser_id"] == a), a))
-    return {"seeds": len(seeds), "found": found_total, "checked": len(candidates),
-            "passed": len(screened["passed"]), "queued": queued, "skipped": len(screened["skipped"])}
+    # failed checks -> retry next night (bumps the attempt count); resolved candidates
+    # (passed or permanently skipped) leave the queue.
+    store.queue_discovery([{**r, "reason": "check-failed"} for r in screened["retry"]], attempted=True)
+    store.dequeue_discovery(passed_ids + [s["advertiser_id"] for s in screened["skipped"]])
+    gaveup = store.prune_exhausted_discovery(mini_config.DISCOVERY_RETRY_MAX)
+
+    _log_discovery(screened, found_total, len(to_check), len(overflow), len(pending), gaveup)
+    return {"seeds": len(seeds), "pending": len(pending), "found": found_total,
+            "checked": len(to_check), "over_limit_requeued": len(overflow),
+            "passed": len(screened["passed"]), "queued": queued,
+            "skipped": len(screened["skipped"]), "retry": len(screened["retry"]),
+            "gave_up": len(gaveup)}
+
+
+def _log_discovery(screened: dict, found: int, checked: int, overflow: int,
+                   pending: int, gaveup: list) -> None:
+    """Per Henry's patch: one line per passed / skipped / retried candidate with its
+    numbers, plus a count per skip reason -- so a night's discovery is fully auditable."""
+    from collections import Counter
+    log.info("discovery: found=%d (pending=%d) checked=%d over_limit_requeued=%d",
+             found, pending, checked, overflow)
+    for p in screened["passed"]:
+        log.info("discovery PASS  %s | %s | ads=%s idle=%sd english=%s fit=%s",
+                 p.get("advertiser_id"), p.get("name"), p.get("us_video_ads"),
+                 p.get("days_since_active"), p.get("english_count"), p.get("fit"))
+    for r in screened["retry"]:
+        log.info("discovery RETRY %s | %s | check-failed (%s)",
+                 r.get("advertiser_id"), r.get("name"),
+                 r.get("detail") or r.get("reason"))
+    for s in screened["skipped"]:
+        nums = {k: s[k] for k in ("us_video_ads", "days_since_active", "english_count", "languages") if k in s}
+        log.info("discovery SKIP  %s | %s | %s %s",
+                 s.get("advertiser_id"), s.get("name"), s.get("reason"), nums or "")
+    counts = Counter(s["reason"] for s in screened["skipped"])
+    if counts:
+        log.info("discovery skip counts: %s", dict(counts))
+    if gaveup:
+        log.info("discovery gave up (too many failed checks): %s", gaveup)
 
 
 def _merged_all_tab(lib_path: Path, now_local: datetime) -> dict:

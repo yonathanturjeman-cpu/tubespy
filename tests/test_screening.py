@@ -130,6 +130,41 @@ def test_junk_source_domain_is_a_free_reject():
     assert "ARjunk" not in probe.calls and "ARrandom" not in probe.calls   # free reject, no probe
 
 
+def test_failed_check_is_retried_not_counted_as_under_min_ads():
+    # A failed Google probe (raised, or no readable ad count / recency) must NOT be
+    # rejected as "under 20 ads": it goes to retry, to re-check on a later night.
+    candidates = [
+        {"advertiser_id": "ARraise", "name": "Raised"},     # probe raises
+        {"advertiser_id": "ARnocount", "name": "No Count"}, # page didn't yield an ad count
+        {"advertiser_id": "ARnodate", "name": "No Date"},   # count ok, recency unreadable
+        {"advertiser_id": "ARlow", "name": "Really Small"}, # a REAL low count -> genuine skip
+        {"advertiser_id": "ARgood", "name": "Good Gear"},
+    ]
+    def probe(aid):
+        if aid == "ARraise":
+            raise RuntimeError("navigation timeout")
+        return {"ARnocount": {"us_video_ads": None, "days_since_active": 3, "samples": [{"video_id": "v"}]},
+                "ARnodate": {"us_video_ads": 40, "days_since_active": None, "samples": [{"video_id": "v"}]},
+                "ARlow": {"us_video_ads": 5, "days_since_active": 3, "samples": []},
+                "ARgood": OK}[aid]
+    out = S.screen_candidates(candidates, probe, _classify({"Good Gear": _v(9, fit=True)}))
+    retry_ids = {r["advertiser_id"] for r in out["retry"]}
+    assert retry_ids == {"ARraise", "ARnocount", "ARnodate"}          # all three retried
+    assert all(r["reason"] == "check-failed" for r in out["retry"])
+    skip_reasons = {r["advertiser_id"]: r["reason"] for r in out["skipped"]}
+    assert skip_reasons == {"ARlow": "under-min-ads"}                 # only the REAL low count is skipped
+    assert out["queued_order"] == ["ARgood"]
+
+
+def test_classifier_failure_is_a_retry_not_a_skip():
+    candidates = [{"advertiser_id": "ARx", "name": "Haiku Down"}]
+    def classify(name, samples):
+        raise RuntimeError("anthropic 529 overloaded")
+    out = S.screen_candidates(candidates, _probe(ARx=OK), classify)
+    assert [r["advertiser_id"] for r in out["retry"]] == ["ARx"]
+    assert out["skipped"] == [] and out["passed"] == []
+
+
 def test_queue_order_is_source_priority_then_fit():
     candidates = [
         {"advertiser_id": "ARa", "name": "A", "priority": False},   # good fit, not sourced
