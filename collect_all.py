@@ -79,6 +79,15 @@ def read_existing_creatives(path: Path) -> list[str]:
     return sorted({canonical_creative_url(item) for item in raw if isinstance(item, str) and CREATIVE_RE.search(item)})
 
 
+def merge_refreshed_creatives(existing_urls: list[str], listed_urls: list[str]) -> tuple[list[str], list[str]]:
+    """On a refresh, keep the saved creative list and append only the NEWLY listed ads,
+    preserving order. Returns (urls, new_urls). Fixes the bug where a refresh reused the
+    saved list without re-listing, so it never discovered new ads."""
+    seen = set(existing_urls)
+    new_urls = [u for u in listed_urls if u not in seen]
+    return existing_urls + new_urls, new_urls
+
+
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
@@ -152,6 +161,38 @@ def note_rate_limit(label: str = "") -> None:
     threshold = int(os.environ.get("TUBESPY_MAX_429", "0") or "0")
     if threshold > 0 and _rate_limit_hits >= threshold:
         raise RateLimitExceeded(f"too many requests x{_rate_limit_hits} (429){(' @ ' + label) if label else ''}")
+
+
+# --- Per-run budget of ad detail pages opened one-by-one (each is a live Google page
+# load, the heaviest / most block-prone part of a scrape). When the night's budget is
+# spent, collect_advertiser opens no more ad pages, keeps progress, and the brand
+# resumes next night. Night-wide (shared across brands), reset once per run. ---
+_ad_pages_opened = 0
+
+
+def reset_ad_pages() -> None:
+    global _ad_pages_opened
+    _ad_pages_opened = 0
+
+
+def ad_pages_opened() -> int:
+    return _ad_pages_opened
+
+
+def _max_ad_pages() -> int:
+    import os
+    return int(os.environ.get("TUBESPY_MAX_AD_PAGES_PER_RUN", "300") or "0")
+
+
+def ad_pages_remaining() -> int:
+    """How many more ad pages may be opened this run. 0 for the max means unlimited."""
+    limit = _max_ad_pages()
+    return (10 ** 9) if limit <= 0 else max(0, limit - _ad_pages_opened)
+
+
+def _consume_ad_pages(n: int) -> None:
+    global _ad_pages_opened
+    _ad_pages_opened += max(0, n)
 
 
 async def resolve_preview_js(context, targets: dict[str, str], limit: int = 4,
@@ -607,13 +648,31 @@ async def collect_advertiser(browser, item: dict[str, Any], concurrency: int) ->
     context = await browser.new_context(locale="en-US")
     page = await context.new_page()
     existing_urls = read_existing_creatives(out / "creative_urls.json")
+    prior_summary = {}
+    summary_path = out / "summary.json"
+    if summary_path.exists():
+        try:
+            prior_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        except Exception:
+            prior_summary = {}
     discovery = None
-    if existing_urls:
+    if existing_urls and prior_summary.get("status") == "partial":
+        # RESUME an unfinished scrape: keep working the saved list; the ad pages still
+        # pending are opened this run. Don't re-list until the brand is finished.
         urls = existing_urls
-        discovery = {"reused_existing": True}
-        # Normalize heterogeneous interrupted-batch artifacts into the canonical list contract.
+        discovery = {"resumed": True}
+        write_json(out / "creative_urls.json", urls)
+    elif existing_urls:
+        # REFRESH a previously completed brand: RE-LIST its ads and open only the NEW
+        # ones. (Reusing the saved list without re-listing meant a refresh never
+        # discovered new ads -- the brand looked unchanged forever.)
+        listed, discovery = await collect_creative_urls(page, item["transparency_url"])
+        urls, new_urls = merge_refreshed_creatives(existing_urls, listed)
+        if discovery is not None:
+            discovery["new_creatives"] = len(new_urls)
         write_json(out / "creative_urls.json", urls)
     else:
+        # FRESH: first listing.
         urls, discovery = await collect_creative_urls(page, item["transparency_url"])
         write_json(out / "creative_urls.json", urls)
     await page.close()
@@ -639,7 +698,13 @@ async def collect_advertiser(browser, item: dict[str, Any], concurrency: int) ->
                           "last_shown": None, "landing_domain": landing_by_url.get(url), "error": None}
     if grid or previews:
         print(json.dumps({"advertiser": name, "fast_resolved": f"{sum(1 for u in urls if u in prior)}/{len(urls)}"}), flush=True)
-    pending = [(index, url) for index, url in enumerate(urls) if url not in prior]
+    pending_all = [(index, url) for index, url in enumerate(urls) if url not in prior]
+    # Per-run ad-page budget: open at most this many detail pages this run; the rest
+    # stay pending and resume next night. Each opened page is counted night-wide.
+    remaining = ad_pages_remaining()
+    pending = pending_all[:remaining]
+    truncated = len(pending) < len(pending_all)
+    _consume_ad_pages(len(pending))
     sem = asyncio.Semaphore(concurrency)
     tasks = [asyncio.create_task(extract_one(context, url, index, sem)) for index, url in pending]
     api_key = _youtube_api_key()
@@ -717,7 +782,12 @@ async def collect_advertiser(browser, item: dict[str, Any], concurrency: int) ->
         "unavailable_youtube_videos": len(unavailable_ids),
         "discovery": discovery,
         "collected_at": datetime.now(timezone.utc).isoformat(),
-        "status": "complete" if not failures and not metadata_failures and by_video else "blocked",
+        # A run cut short by the ad-page budget is "partial" (keep progress, resume next
+        # night), distinct from "blocked" (a failure) and "complete".
+        "status": ("partial" if truncated else
+                   ("complete" if not failures and not metadata_failures and by_video else "blocked")),
+        "truncated": truncated,
+        "pending_creatives": len(pending_all) - len(pending),
     }
     write_json(out / "summary.json", summary)
     return summary

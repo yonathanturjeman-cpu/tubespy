@@ -66,6 +66,12 @@ NIGHTLY_BUDGET_SECONDS = int(os.environ.get("TUBESPY_BUDGET_SECONDS", str(2 * 36
 SCRAPE_CONCURRENCY = 1                 # one advertiser at a time
 # Max first-time (new) brand scrapes per night (D/I): 5 now; raise to 20 later.
 MAX_NEW_BRANDS_PER_RUN = int(os.environ.get("TUBESPY_MAX_NEW_PER_RUN", "5"))
+# Hard cap on how many brands are scraped in a single run. Default 1 (one brand a
+# night) after the Google block; raise later. Long-overdue and smallest brands first.
+MAX_BRANDS_PER_RUN = int(os.environ.get("TUBESPY_MAX_BRANDS_PER_RUN", "1"))
+# Hard cap on ad detail pages opened one-by-one in a single run. When reached the
+# night stops scraping cleanly, keeps progress, and resumes the same brand next night.
+MAX_AD_PAGES_PER_RUN = int(os.environ.get("TUBESPY_MAX_AD_PAGES_PER_RUN", "300"))
 PER_CREATIVE_SECONDS = float(os.environ.get("TUBESPY_PER_CREATIVE_SECONDS", "1.3"))
 # Stop the whole night after this many Google "too many requests" (429) hits,
 # counting even the ones the scraper retries per ad.

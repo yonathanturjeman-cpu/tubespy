@@ -96,13 +96,35 @@ def _last_ad_at_by_advertiser(lib_path: Path) -> dict:
     return out
 
 
+def _ad_count_by_advertiser(lib_path: Path) -> dict:
+    """advertiser_id -> its real ad (creative) count in the library, for a time estimate
+    based on real numbers (not a flat guess) and the smallest-first ordering. Uses the
+    summed creative_count, falling back to the video count."""
+    out: dict = {}
+    if not lib_path.exists():
+        return out
+    try:
+        lib = json.loads(lib_path.read_text(encoding="utf-8"))
+    except Exception:
+        return out
+    for a in lib.get("advertisers", []):
+        aid = (a.get("advertiser") or {}).get("google_advertiser_id")
+        if not aid:
+            continue
+        videos = a.get("videos") or []
+        creatives = sum(int(v.get("creative_count") or 0) for v in videos)
+        out[aid] = creatives or len(videos)
+    return out
+
+
 def _plan_brands(store, now_local: datetime, lib_path: Path | None = None):
-    """Due brands for tonight, newest-successful-scrape as the incremental cursor,
-    first-time scrapes capped. last_ad_at comes from each brand's newest ad in the
-    library so active brands tier weekly (not everything monthly)."""
+    """Due brands for tonight. last_ad_at and ad_count come from the library so active
+    brands tier weekly and the estimate/ordering use real ad counts; a brand whose
+    scrape is mid-way (store state 'partial') resumes first."""
     import refresh_policy
     now_ts = now_local.timestamp()
     last_ad = _last_ad_at_by_advertiser(lib_path) if lib_path else {}
+    ad_count = _ad_count_by_advertiser(lib_path) if lib_path else {}
     brands = []
     for row in store.list():
         if row.get("state") == "inactive":
@@ -111,11 +133,13 @@ def _plan_brands(store, now_local: datetime, lib_path: Path | None = None):
         brands.append({"advertiser_id": aid,
                        "name": row.get("name"), "transparency_url": row.get("url"),
                        "last_scraped_at": row.get("completed_at"),
-                       "last_ad_at": last_ad.get(aid)})
+                       "last_ad_at": last_ad.get(aid), "ad_count": ad_count.get(aid),
+                       "resuming": row.get("state") == "partial"})
     plan = refresh_policy.plan_run(brands, now_ts,
                                    budget_s=mini_config.NIGHTLY_BUDGET_SECONDS,
                                    per_creative_s=mini_config.PER_CREATIVE_SECONDS,
-                                   max_new=mini_config.MAX_NEW_BRANDS_PER_RUN)
+                                   max_new=mini_config.MAX_NEW_BRANDS_PER_RUN,
+                                   max_brands=mini_config.MAX_BRANDS_PER_RUN)
     return plan
 
 
@@ -143,6 +167,7 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
     from add_brand import Store
     collect_all.RAW = mini_config.EXPORTS_DIR            # keep every raw scrape in OUR exports
     collect_all.reset_rate_limit()                      # fresh 429 counter for the night
+    collect_all.reset_ad_pages()                        # fresh per-run ad-page budget
 
     store = Store(mini_config.STORE_PATH)
     lib_path = mini_config.OUR_ROOT / "public" / "data" / "library.json"
@@ -171,6 +196,10 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
                 if _time.monotonic() >= deadline:
                     log.info("budget reached; deferring the rest of the scrape queue")
                     break
+                if collect_all.ad_pages_remaining() <= 0:
+                    log.info("ad-page budget spent (%d); deferring the rest of the scrape queue",
+                             collect_all.ad_pages_opened())
+                    break
                 name, url = brand.get("name"), brand.get("transparency_url")
                 if not (name and url):
                     continue
@@ -185,11 +214,17 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
                 if nightly.is_block_signal(summary):
                     report["blocked"] = True
                     raise nightly.NightBlocked(f"Google block while scraping {name}: {summary.get('reason') or summary.get('status')}")
-                # Build this brand's videos into library.json now and mark it scraped,
-                # so the planner doesn't re-scrape it every night (#1).
-                integrated = _integrate_brand(brand, now_local, lib_path, store)
+                # Build this brand's videos into library.json now. A PARTIAL run (stopped
+                # by the ad-page budget) keeps its progress but stays due so it resumes
+                # the same brand next night; only a COMPLETE run is marked scraped (#1).
+                complete = summary.get("status") == "complete"
+                integrated = _integrate_brand(brand, now_local, lib_path, store, complete=complete)
                 report["scraped"].append({"name": name, "status": summary.get("status"),
+                                          "pending_creatives": summary.get("pending_creatives"),
                                           "videos": integrated.get("videos"), "integrated": integrated.get("ok")})
+                if not complete:
+                    log.info("scrape: %s is PARTIAL (%s ads pending); resumes next night",
+                             name, summary.get("pending_creatives"))
         finally:
             await browser.close()
 
@@ -260,10 +295,11 @@ def _log_step_summary(report: dict) -> None:
     log.info("STEP publish     | %s", j(report.get("published")))
 
 
-def _integrate_brand(brand: dict, now_local: datetime, lib_path: Path, store) -> dict:
-    """After a successful scrape: build this brand's videos from its fresh raw export
-    into library.json (insert/replace by advertiser ID) and record completed_at in our
-    store, so the planner treats it as refreshed and does not re-scrape it every night."""
+def _integrate_brand(brand: dict, now_local: datetime, lib_path: Path, store, complete: bool = True) -> dict:
+    """Build this brand's videos from its fresh raw export into library.json (insert/
+    replace by advertiser ID). A COMPLETE scrape records completed_at and marks the brand
+    scraped so the planner won't re-run it every night; a PARTIAL scrape keeps the videos
+    but marks the brand 'partial' (no completed_at) so it stays due and resumes next night."""
     import collect_all
     import time as _t
     slug = collect_all.slugify(brand.get("name") or "")
@@ -288,11 +324,16 @@ def _integrate_brand(brand: dict, now_local: datetime, lib_path: Path, store) ->
     store_id = brand.get("advertiser_id") or aid
     try:
         with store.connect() as db:
-            db.execute("UPDATE brands SET state='complete', completed_at=?, message=? WHERE advertiser_id=?",
-                       (_t.time(), "Scraped and built into the library.", store_id))
+            if complete:
+                db.execute("UPDATE brands SET state='complete', completed_at=?, message=? WHERE advertiser_id=?",
+                           (_t.time(), "Scraped and built into the library.", store_id))
+            else:
+                # Partial: keep it due (no completed_at change) and flag it to resume first.
+                db.execute("UPDATE brands SET state='partial', message=? WHERE advertiser_id=?",
+                           ("Partial scrape; resumes next night.", store_id))
     except Exception as exc:
-        log.warning("integrate: could not record completed_at for %s: %s", store_id, exc)
-    return {"ok": True, "videos": len(dataset["videos"]), "advertiser_id": aid}
+        log.warning("integrate: could not record scrape state for %s: %s", store_id, exc)
+    return {"ok": True, "videos": len(dataset["videos"]), "advertiser_id": aid, "complete": complete}
 
 
 def _priority_ids(store) -> set:

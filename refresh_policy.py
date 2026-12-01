@@ -49,31 +49,51 @@ def scrape_since(brand: dict):
     return brand.get("last_scraped_at")
 
 
+def _overdue(brand: dict, now_ts: float, days: int = 30) -> bool:
+    """True if the brand has not been scraped in `days`+ days (or never)."""
+    last = brand.get("last_scraped_at")
+    return (not last) or (now_ts - last) >= days * 86400
+
+
 def _expected_creatives(brand: dict) -> int:
+    """How many creatives tonight's run will open, used for both the time estimate and
+    the smallest-first ordering. Based on the brand's REAL ad count when known (so a
+    4,692-ad brand is estimated as 4,692, not a flat guess); a first scrape opens the
+    whole brand, an incremental run only a small delta."""
     if brand.get("expected_new_creatives") is not None:
         return max(0, int(brand["expected_new_creatives"]))
-    # First scrape: assume a full (large) pull; incremental: a small delta.
+    ads = brand.get("ad_count")
+    if ads is not None:
+        ads = max(0, int(ads))
+        return ads if not brand.get("last_scraped_at") else min(ads, 80)
     return 1500 if not brand.get("last_scraped_at") else 80
 
 
 def plan_run(brands, now_ts, *, budget_s=None, per_creative_s=None,
-             max_new=None, expected_fn=None):
-    """Pick the batch of due brands that fits tonight's time budget.
+             max_new=None, max_brands=None, expected_fn=None):
+    """Pick the brands to scrape tonight. Returns {'selected','deferred',
+    'estimated_seconds'}.
 
-    Returns {'selected', 'deferred', 'estimated_seconds'}. Priority: weekly tier
-    before monthly; within a tier, longest-waiting first. A brand that alone
-    exceeds the whole budget is still taken once (so a huge aggregator can never
-    be starved forever), but only when nothing else is selected yet."""
+    Order: a brand whose scrape is mid-way (resuming) first, so we finish it before
+    starting another; then brands not scraped in 30+ days; then smallest first, so a
+    night chips at the backlog without one huge brand hogging it. At most `max_brands`
+    are taken (default 1 after the Google block). A brand that alone exceeds the whole
+    budget is still taken once (never starved), but only as the first pick."""
     budget_s = cfg.NIGHTLY_BUDGET_SECONDS if budget_s is None else budget_s
     per = cfg.PER_CREATIVE_SECONDS if per_creative_s is None else per_creative_s
     max_new = cfg.MAX_NEW_BRANDS_PER_RUN if max_new is None else max_new
+    max_brands = cfg.MAX_BRANDS_PER_RUN if max_brands is None else max_brands
     est = expected_fn or _expected_creatives
 
-    due = [b for b in brands if is_due(b, now_ts)]
-    due.sort(key=lambda b: (tier_for(b, now_ts) != "weekly", b.get("last_scraped_at") or 0))
+    due = [b for b in brands if b.get("resuming") or is_due(b, now_ts)]
+    due.sort(key=lambda b: (0 if b.get("resuming") else 1,
+                            0 if _overdue(b, now_ts) else 1,
+                            est(b)))
 
     selected, spent, new_count = [], 0.0, 0
     for b in due:
+        if max_brands and len(selected) >= max_brands:
+            break  # hard per-run cap (default 1 brand a night)
         first_time = not b.get("last_scraped_at")
         if first_time and new_count >= max_new:
             continue  # protect the IP: cap costly first-time scrapes per run

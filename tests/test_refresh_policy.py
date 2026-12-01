@@ -33,25 +33,56 @@ def test_scrape_since_is_incremental_cursor():
     assert rp.scrape_since(brand("x", last_scraped=NOW - DAY)) == NOW - DAY
 
 
-def test_plan_run_budget_prioritizes_weekly_and_defers_overflow():
+def test_plan_run_budget_packs_smallest_first_and_defers_overflow():
+    # all overdue (40d) -> ordered smallest first; budget fits small+mid, big deferred
     brands = [
-        brand("weekly_old", last_scraped=NOW - 8 * DAY, last_ad=NOW, expected=100),
-        brand("monthly", last_scraped=NOW - 40 * DAY, last_ad=NOW - 100 * DAY, expected=100),
-        brand("weekly_new", last_scraped=NOW - 8 * DAY, last_ad=NOW, expected=100),
+        brand("big", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=200),
+        brand("small", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=100),
+        brand("mid", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=150),
     ]
-    # budget fits ~2 brands of 100 creatives at 1s each
-    plan = rp.plan_run(brands, NOW, budget_s=250, per_creative_s=1.0, max_new=99)
-    picked = [b["advertiser_id"] for b in plan["selected"]]
-    assert picked[0].startswith("weekly") and picked[1].startswith("weekly")  # weekly first
-    assert [b["advertiser_id"] for b in plan["deferred"]] == ["monthly"]      # overflow deferred
-    assert plan["estimated_seconds"] == 200
+    plan = rp.plan_run(brands, NOW, budget_s=260, per_creative_s=1.0, max_new=99, max_brands=99)
+    assert [b["advertiser_id"] for b in plan["selected"]] == ["small", "mid"]
+    assert [b["advertiser_id"] for b in plan["deferred"]] == ["big"]
+    assert plan["estimated_seconds"] == 250
+
+
+def test_plan_run_caps_brands_per_run_default_one():
+    brands = [brand(f"b{i}", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=10) for i in range(5)]
+    plan = rp.plan_run(brands, NOW, budget_s=10 ** 9, per_creative_s=1.0, max_new=99)  # default max_brands=1
+    assert len(plan["selected"]) == 1 and len(plan["deferred"]) == 4
+
+
+def test_plan_run_orders_overdue_then_smallest():
+    brands = [
+        brand("recent_small", last_scraped=NOW - 8 * DAY, last_ad=NOW, expected=10),    # due, not 30d-overdue
+        brand("overdue_big", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=500),   # overdue
+        brand("overdue_small", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=50),  # overdue, smallest
+    ]
+    plan = rp.plan_run(brands, NOW, budget_s=10 ** 9, per_creative_s=1.0, max_new=99, max_brands=99)
+    assert [b["advertiser_id"] for b in plan["selected"]] == ["overdue_small", "overdue_big", "recent_small"]
+
+
+def test_plan_run_resumes_a_partial_brand_first():
+    brands = [
+        brand("small_overdue", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=10),
+        {**brand("big_recent", last_scraped=NOW - 2 * DAY, last_ad=NOW, expected=9999), "resuming": True},
+    ]
+    plan = rp.plan_run(brands, NOW, budget_s=10 ** 9, per_creative_s=1.0, max_new=99, max_brands=1)
+    assert [b["advertiser_id"] for b in plan["selected"]] == ["big_recent"]  # resume first despite size/recency
 
 
 def test_plan_run_caps_first_time_scrapes():
     firsts = [brand(f"first{i}", expected=100) for i in range(5)]
-    plan = rp.plan_run(firsts, NOW, budget_s=10 ** 9, per_creative_s=1.0, max_new=2)
+    plan = rp.plan_run(firsts, NOW, budget_s=10 ** 9, per_creative_s=1.0, max_new=2, max_brands=99)
     assert len(plan["selected"]) == 2            # only 2 first-time scrapes per run
     assert len(plan["deferred"]) == 3
+
+
+def test_expected_creatives_uses_real_ad_count():
+    assert rp._expected_creatives({"ad_count": 4692}) == 4692                         # first scrape: whole brand
+    assert rp._expected_creatives({"ad_count": 4692, "last_scraped_at": NOW}) == 80   # incremental: bounded delta
+    assert rp._expected_creatives({"ad_count": 30, "last_scraped_at": NOW}) == 30     # incremental: min(ads, 80)
+    assert rp._expected_creatives({}) == 1500                                         # unknown first scrape: default
 
 
 def test_huge_brand_is_not_starved():
