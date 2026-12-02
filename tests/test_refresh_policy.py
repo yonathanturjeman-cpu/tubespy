@@ -34,22 +34,34 @@ def test_scrape_since_is_incremental_cursor():
 
 
 def test_plan_run_budget_packs_smallest_first_and_defers_overflow():
-    # all overdue (40d) -> ordered smallest first; budget fits small+mid, big deferred
+    # all overdue (40d) -> ordered smallest first; wall-clock budget fits small+mid, big deferred
     brands = [
         brand("big", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=200),
         brand("small", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=100),
         brand("mid", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=150),
     ]
-    plan = rp.plan_run(brands, NOW, budget_s=260, per_creative_s=1.0, max_new=99, max_brands=99)
+    plan = rp.plan_run(brands, NOW, budget_s=260, per_creative_s=1.0, max_new=99, max_ad_pages=0)
     assert [b["advertiser_id"] for b in plan["selected"]] == ["small", "mid"]
     assert [b["advertiser_id"] for b in plan["deferred"]] == ["big"]
     assert plan["estimated_seconds"] == 250
 
 
-def test_plan_run_caps_brands_per_run_default_one():
+def test_ad_page_budget_is_the_main_limit_packing_many_small_brands():
+    # the per-night ad-page budget (300), not a brand count, is what stops the run:
+    # ~11 small brands of 27 ads fit; the rest defer to the next night.
+    brands = [brand(f"b{i:02d}", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=27) for i in range(20)]
+    plan = rp.plan_run(brands, NOW, budget_s=10 ** 9, per_creative_s=1.0, max_new=99,
+                       max_brands=0, max_ad_pages=300)
+    assert len(plan["selected"]) == 12            # 11*27=297 < 300 <= 12*27=324
+    assert plan["estimated_seconds"] == 300       # capped at the ad-page budget
+
+
+def test_max_brands_is_an_optional_extra_cap():
     brands = [brand(f"b{i}", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=10) for i in range(5)]
-    plan = rp.plan_run(brands, NOW, budget_s=10 ** 9, per_creative_s=1.0, max_new=99)  # default max_brands=1
-    assert len(plan["selected"]) == 1 and len(plan["deferred"]) == 4
+    assert len(rp.plan_run(brands, NOW, budget_s=10 ** 9, per_creative_s=1.0,
+                           max_new=99, max_brands=0, max_ad_pages=0)["selected"]) == 5   # off: all
+    assert len(rp.plan_run(brands, NOW, budget_s=10 ** 9, per_creative_s=1.0,
+                           max_new=99, max_brands=1)["selected"]) == 1                   # one-a-night mode
 
 
 def test_plan_run_orders_overdue_then_smallest():
@@ -58,7 +70,8 @@ def test_plan_run_orders_overdue_then_smallest():
         brand("overdue_big", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=500),   # overdue
         brand("overdue_small", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=50),  # overdue, smallest
     ]
-    plan = rp.plan_run(brands, NOW, budget_s=10 ** 9, per_creative_s=1.0, max_new=99, max_brands=99)
+    plan = rp.plan_run(brands, NOW, budget_s=10 ** 9, per_creative_s=1.0, max_new=99,
+                       max_brands=99, max_ad_pages=0)
     assert [b["advertiser_id"] for b in plan["selected"]] == ["overdue_small", "overdue_big", "recent_small"]
 
 

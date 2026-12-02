@@ -233,6 +233,8 @@ def screen_candidates(candidates: list[dict], probe_fn, classify_fn,
             probe = probe_fn(cand["advertiser_id"]) or {}
         except Exception as exc:
             recheck(cand, "check-failed", detail=f"{type(exc).__name__}: {exc}"); continue
+        if probe.get("probe_error"):     # the live probe raised; carry its real cause through
+            recheck(cand, "check-failed", detail=probe["probe_error"]); continue
         ads = probe.get("us_video_ads")
         if ads is None:
             recheck(cand, "check-failed", us_video_ads=None); continue   # count unreadable != under-min
@@ -272,8 +274,10 @@ def screen_candidates(candidates: list[dict], probe_fn, classify_fn,
 # ---------- the live ATC probe (injected; validated on deploy) ----------
 
 def parse_reported_ads(body_text: str) -> int | None:
-    """'~1,120 ads' / '~2.5K ads' on the region=US&format=VIDEO advertiser page -> int."""
-    m = re.search(r"~\s*([\d,.]+)\s*([KMB]?)\s+ads", body_text or "", re.I)
+    """'~1,120 ads' / '2.5K ads' / '27 ads' on the region=US&format=VIDEO advertiser page
+    -> int. The '~' is OPTIONAL: current ATC shows the count WITHOUT it (e.g. '27 ads'),
+    and requiring the tilde made every probe read no count -> every check failed."""
+    m = re.search(r"~?\s*([\d][\d,.]*)\s*([KMB]?)\s+ads\b", body_text or "", re.I)
     if not m:
         return None
     try:
@@ -320,13 +324,44 @@ def pick_sample(newest_ids: list[str], meta: dict,
              "thumbnail_url": f"https://i.ytimg.com/vi/{v}/hqdefault.jpg"} for v in chosen[:size]]
 
 
+def parse_search_overview(bodies: list[str]) -> dict:
+    """Pull the advertiser NAME, the newest ad's LAST-SHOWN epoch, and how many creatives
+    were returned, out of the SearchCreatives RPC responses -- the structured data we
+    already capture. The ATC page's rendered DOM has no <h1> and a tilde-less count, so
+    reading name/recency/count from the RPC instead of scraped text is what makes the
+    probe reliable. RPC shape per creative: {"1":advertiser_id, "7":{"1":last_shown_epoch},
+    "12":advertiser_name, ...}."""
+    name = None
+    last_shown = None
+    creatives = 0
+    for b in bodies:
+        try:
+            data = json.loads((b or "").lstrip(")]}'\n"))
+        except Exception:
+            continue
+        for item in data.get("1") or []:
+            if not isinstance(item, dict):
+                continue
+            creatives += 1
+            if name is None and isinstance(item.get("12"), str) and item["12"].strip():
+                name = item["12"].strip()
+            ts = (item.get("7") or {}).get("1") if isinstance(item.get("7"), dict) else None
+            try:
+                ts = int(ts)
+            except (TypeError, ValueError):
+                ts = None
+            if ts and (last_shown is None or ts > last_shown):
+                last_shown = ts
+    return {"name": name, "last_shown_epoch": last_shown, "creatives_seen": creatives}
+
+
 async def probe_advertiser(page, advertiser_id: str, meta_fn=None,
                            now: datetime | None = None) -> dict:
-    """ONE light ATC visit (no full recovery): the US video-ad count, recency from the
-    newest creative, and a SAMPLE_SIZE mix of newest + most-viewed video IDs. meta_fn(
-    ids) -> {id: {'title':..., 'views':...}} supplies titles and view counts (e.g. a
-    YouTube videos.list helper, 1 unit / 50 IDs); thumbnails are derived from the IDs.
-    Reuses collect_all's proven primitives."""
+    """ONE light ATC visit (no full recovery): the US video-ad count, recency, advertiser
+    name, and a SAMPLE_SIZE mix of video IDs -- all from the SearchCreatives RPC we
+    capture (the rendered page is unreliable: no <h1>, tilde-less count). meta_fn(ids) ->
+    {id: {'title':..., 'views':...}} supplies titles and view counts; thumbnails are
+    derived from the IDs. No creative detail page is opened (lighter on Google)."""
     import collect_all
     url = (f"https://adstransparency.google.com/advertiser/{advertiser_id}"
            "?region=US&format=VIDEO&platform=YOUTUBE&hl=en")
@@ -347,21 +382,32 @@ async def probe_advertiser(page, advertiser_id: str, meta_fn=None,
         await page.goto(url, wait_until="domcontentloaded", timeout=90_000)
         await page.wait_for_timeout(3_000)
         body = await page.locator("body").inner_text()
-        us_video_ads = parse_reported_ads(body)
-        adv_name = None                                   # best-effort advertiser name (for the giant filter)
-        try:
-            adv_name = await page.locator("advertiser-name, h1").first.inner_text(timeout=2_000)
-            adv_name = (adv_name or "").strip() or None
-        except Exception:
-            adv_name = None
 
-        # {creative URL: preview content.js URL}, in ATC order (newest first). No scroll:
-        # the first SearchCreatives batch (~40 creatives) is ample for the sample pool.
-        await page.wait_for_timeout(500)
+        overview = parse_search_overview(bodies)
+        # Count: the rendered "N ads" when present, else how many creatives the RPC
+        # returned (a floor that still clears the >= MIN_US_VIDEO_ADS gate).
+        us_video_ads = parse_reported_ads(body)
+        if us_video_ads is None and overview["creatives_seen"]:
+            us_video_ads = overview["creatives_seen"]
+        adv_name = overview["name"]
+        if not adv_name:                                  # last resort: the DOM, if it has a header
+            try:
+                adv_name = (await page.locator("advertiser-name, h1").first.inner_text(timeout=2_000) or "").strip() or None
+            except Exception:
+                adv_name = None
+
+        # recency from the RPC's newest last-shown epoch (no detail page needed)
+        days = None
+        if overview["last_shown_epoch"]:
+            ref = now or datetime.now(timezone.utc)
+            shown = datetime.fromtimestamp(overview["last_shown_epoch"], tz=timezone.utc)
+            days = max(0, (ref - shown).days)
+
+        # sample pool: resolve the first batch's preview scripts (newest-first order)
         targets: dict[str, str] = {}
         for b in bodies:
             targets.update(collect_all.parse_search_creatives(b))
-        pool_targets = dict(list(targets.items())[:3 * SAMPLE_SIZE])   # resolve a pool, then pick
+        pool_targets = dict(list(targets.items())[:3 * SAMPLE_SIZE])
         newest_ids: list[str] = []
         if pool_targets:
             resolved = await collect_all.resolve_preview_js(page.context, pool_targets, limit=4)
@@ -369,19 +415,6 @@ async def probe_advertiser(page, advertiser_id: str, meta_fn=None,
                 for vid in resolved.get(creative_url, []):
                     if vid not in newest_ids:
                         newest_ids.append(vid)
-
-        # recency: the newest creative's "Last shown" (ONE detail page, not the whole set)
-        days = None
-        newest = next(iter(targets), None)
-        if newest:
-            try:
-                detail = await collect_all.extract_one(page.context, newest, 0, asyncio.Semaphore(1))
-                days = days_since(detail.get("last_shown"), now)
-                for vid in detail.get("video_ids") or []:
-                    if vid not in newest_ids:
-                        newest_ids.append(vid)
-            except Exception:
-                days = None
 
     meta = meta_fn(newest_ids) if (meta_fn and newest_ids) else {}
     samples = pick_sample(newest_ids, meta or {})

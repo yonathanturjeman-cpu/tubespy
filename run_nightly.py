@@ -139,7 +139,8 @@ def _plan_brands(store, now_local: datetime, lib_path: Path | None = None):
                                    budget_s=mini_config.NIGHTLY_BUDGET_SECONDS,
                                    per_creative_s=mini_config.PER_CREATIVE_SECONDS,
                                    max_new=mini_config.MAX_NEW_BRANDS_PER_RUN,
-                                   max_brands=mini_config.MAX_BRANDS_PER_RUN)
+                                   max_brands=mini_config.MAX_BRANDS_PER_RUN,
+                                   max_ad_pages=mini_config.MAX_AD_PAGES_PER_RUN)
     return plan
 
 
@@ -403,15 +404,24 @@ async def _discover_and_screen(context, store, lib_path, prio, now_local) -> dic
 
     probes = {}
     for c in to_check:
+        aid = c["advertiser_id"]
         pg = await context.new_page()
         try:
-            probes[c["advertiser_id"]] = await screening.probe_advertiser(pg, c["advertiser_id"], now=now_local)
-            if probes[c["advertiser_id"]].get("name"):
-                c["name"] = probes[c["advertiser_id"]]["name"]
+            probe = await screening.probe_advertiser(pg, aid, now=now_local)
+            probes[aid] = probe
+            if probe.get("name"):
+                c["name"] = probe["name"]
+            if probe.get("us_video_ads") is None:
+                log.warning("discovery probe %s read no ad count (name=%s, samples=%d)",
+                            aid, probe.get("name"), len(probe.get("samples") or []))
         except Exception as exc:
-            if nightly.is_block_signal(f"{type(exc).__name__}: {exc}"):
+            detail = f"{type(exc).__name__}: {exc}"
+            if nightly.is_block_signal(detail):
                 raise nightly.NightBlocked(f"Google block during discovery probe: {exc}")
-            # otherwise leave this advertiser unprobed -> screen_candidates marks it check-failed
+            # Record the REAL failure so it shows up as the check-failed reason, not a
+            # silent empty probe (Henry's #1: every failed check must log its cause).
+            log.warning("discovery probe FAILED %s: %s", aid, detail)
+            probes[aid] = {"probe_error": detail}
         finally:
             await pg.close()
     screened = screening.screen_candidates(to_check, lambda a: probes.get(a, {}),

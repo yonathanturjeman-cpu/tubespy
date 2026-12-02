@@ -70,19 +70,21 @@ def _expected_creatives(brand: dict) -> int:
 
 
 def plan_run(brands, now_ts, *, budget_s=None, per_creative_s=None,
-             max_new=None, max_brands=None, expected_fn=None):
+             max_new=None, max_brands=None, max_ad_pages=None, expected_fn=None):
     """Pick the brands to scrape tonight. Returns {'selected','deferred',
     'estimated_seconds'}.
 
-    Order: a brand whose scrape is mid-way (resuming) first, so we finish it before
-    starting another; then brands not scraped in 30+ days; then smallest first, so a
-    night chips at the backlog without one huge brand hogging it. At most `max_brands`
-    are taken (default 1 after the Google block). A brand that alone exceeds the whole
-    budget is still taken once (never starved), but only as the first pick."""
+    The MAIN limit is the ad-page budget: brands are packed smallest-first until their
+    cumulative real ad count reaches `max_ad_pages`, so a night keeps scraping the next
+    brand while pages (and time) remain and a big brand is taken but runs only up to the
+    budget (it resumes next night). Order: a brand whose scrape is mid-way (resuming)
+    first; then not scraped in 30+ days; then smallest first. `max_brands` is an OPTIONAL
+    extra cap (0 = off). A brand that alone exceeds the budget is still taken once."""
     budget_s = cfg.NIGHTLY_BUDGET_SECONDS if budget_s is None else budget_s
     per = cfg.PER_CREATIVE_SECONDS if per_creative_s is None else per_creative_s
     max_new = cfg.MAX_NEW_BRANDS_PER_RUN if max_new is None else max_new
     max_brands = cfg.MAX_BRANDS_PER_RUN if max_brands is None else max_brands
+    max_ad_pages = cfg.MAX_AD_PAGES_PER_RUN if max_ad_pages is None else max_ad_pages
     est = expected_fn or _expected_creatives
 
     due = [b for b in brands if b.get("resuming") or is_due(b, now_ts)]
@@ -90,22 +92,26 @@ def plan_run(brands, now_ts, *, budget_s=None, per_creative_s=None,
                             0 if _overdue(b, now_ts) else 1,
                             est(b)))
 
-    selected, spent, new_count = [], 0.0, 0
+    selected, pages, new_count = [], 0, 0
     for b in due:
         if max_brands and len(selected) >= max_brands:
-            break  # hard per-run cap (default 1 brand a night)
+            break  # optional extra per-run brand cap
+        if max_ad_pages and pages >= max_ad_pages and selected:
+            break  # ad-page budget full; the rest roll to the next run
         first_time = not b.get("last_scraped_at")
         if first_time and new_count >= max_new:
             continue  # protect the IP: cap costly first-time scrapes per run
-        cost = est(b) * per
-        if spent + cost > budget_s and selected:
-            continue  # doesn't fit tonight; try to pack a smaller one, else defer
+        e = est(b)
+        if selected and (pages + e) * per > budget_s:
+            continue  # doesn't fit tonight's wall-clock; try a smaller one, else defer
         selected.append(b)
-        spent += cost
+        pages += e
         new_count += 1 if first_time else 0
     chosen = {id(b) for b in selected}
     deferred = [b for b in due if id(b) not in chosen]
-    return {"selected": selected, "deferred": deferred, "estimated_seconds": round(spent)}
+    # The night opens at most `max_ad_pages` ad pages, so the estimate is capped there.
+    effective = min(pages, max_ad_pages) if max_ad_pages else pages
+    return {"selected": selected, "deferred": deferred, "estimated_seconds": round(effective * per)}
 
 
 def weekly_capacity(budget_s=None, per_creative_s=None, avg_incremental_creatives=80,

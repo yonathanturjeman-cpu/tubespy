@@ -102,7 +102,8 @@ def test_partial_scrape_stays_due_and_resumes_first(tmp_path, monkeypatch):
     # add a small overdue brand that would normally win smallest-first; the partial one resumes first
     store.seed_completed([{"advertiser_id": "AR10000000010", "name": "Tiny", "completed_at": NOW.timestamp() - 40 * 86400}])
     selected = R._plan_brands(store, NOW, lib)["selected"]
-    assert [b["advertiser_id"] for b in selected] == ["AR10000000009"]    # resume first, max_brands=1
+    assert selected[0]["advertiser_id"] == "AR10000000009"               # the partial brand resumes first
+    assert selected[0]["resuming"] is True
 
 
 def test_seed_store_from_library_is_idempotent(tmp_path):

@@ -2,6 +2,7 @@
 gate, Haiku English-count gate (>=2 of the sample), fit used only for queue priority
 (never a skip), and a reason for every skip. Orchestrator is pure; probe + classify
 are stubbed."""
+import json
 from datetime import datetime, timezone
 
 import screening as S
@@ -24,6 +25,32 @@ def test_parse_reported_ads_handles_suffixes():
     assert S.parse_reported_ads("~2.5K ads") == 2500
     assert S.parse_reported_ads("~3M ads") == 3_000_000
     assert S.parse_reported_ads("no count here") is None
+
+
+def test_parse_reported_ads_without_tilde():
+    # current ATC renders the count WITHOUT a tilde ("27 ads"); requiring '~' made every
+    # probe read no count, so every discovery check failed.
+    assert S.parse_reported_ads("Ads In United States\n27 ads\nPrivacy") == 27
+    assert S.parse_reported_ads("5K ads") == 5000
+    assert S.parse_reported_ads("Political ads and more") is None     # no number -> no false match
+
+
+def test_parse_search_overview_reads_name_recency_count_from_rpc():
+    # the SearchCreatives RPC carries the advertiser name (field "12") and each creative's
+    # last-shown epoch (field "7"."1") -- the rendered DOM has neither reliably.
+    body = ")]}'\n" + json.dumps({"1": [
+        {"1": "AR1", "2": "CR1", "7": {"1": "1795774279"}, "12": "武汉市瑞旺丰商贸有限公司"},
+        {"1": "AR1", "2": "CR2", "7": {"1": "1784894529"}, "12": "武汉市瑞旺丰商贸有限公司"},
+    ]})
+    out = S.parse_search_overview([body])
+    assert out["name"] == "武汉市瑞旺丰商贸有限公司"
+    assert out["last_shown_epoch"] == 1795774279          # the NEWEST (max) last-shown
+    assert out["creatives_seen"] == 2
+
+
+def test_parse_search_overview_tolerates_junk():
+    assert S.parse_search_overview(["not json", ")]}'\n{}"]) == {
+        "name": None, "last_shown_epoch": None, "creatives_seen": 0}
 
 
 def test_days_since_parses_last_shown():
@@ -154,6 +181,17 @@ def test_failed_check_is_retried_not_counted_as_under_min_ads():
     skip_reasons = {r["advertiser_id"]: r["reason"] for r in out["skipped"]}
     assert skip_reasons == {"ARlow": "under-min-ads"}                 # only the REAL low count is skipped
     assert out["queued_order"] == ["ARgood"]
+
+
+def test_probe_error_detail_surfaces_as_the_check_failed_reason():
+    # the live probe loop stores {"probe_error": detail}; screen_candidates must carry
+    # that real cause into the retry entry (Henry's #1: log the real reason).
+    candidates = [{"advertiser_id": "ARerr", "name": "Boom"}]
+    probe = _probe(ARerr={"probe_error": "TimeoutError: goto exceeded 90000ms"})
+    out = S.screen_candidates(candidates, probe, _classify({}))
+    assert out["retry"][0]["reason"] == "check-failed"
+    assert out["retry"][0]["detail"] == "TimeoutError: goto exceeded 90000ms"
+    assert out["skipped"] == [] and out["passed"] == []
 
 
 def test_classifier_failure_is_a_retry_not_a_skip():
