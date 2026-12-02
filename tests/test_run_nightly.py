@@ -71,6 +71,53 @@ def test_merge_discovery_candidates_prefers_pending_dedupes_and_excludes():
     assert next(c for c in out if c["advertiser_id"] == "ARwait")["source_domain"] == "w.com"
 
 
+def test_max_ads_for_caps_only_huge_brands():
+    assert R._max_ads_for(20000) == R.mini_config.MAX_ADS_PER_BRAND   # huge -> newest N
+    assert R._max_ads_for(300) is None                                # normal brand -> scrape all
+    assert R._max_ads_for(None) is None
+    assert R._max_ads_for(R.mini_config.HUGE_BRAND_ADS_THRESHOLD) is None   # exactly at threshold: not huge
+
+
+def test_planner_uses_store_ad_count_for_a_new_brand(tmp_path):
+    # a discovered brand not in the library: the planner must estimate from the ad count
+    # the discovery check saved in the store (small -> sorts first), not 1500.
+    from add_brand import Store
+    import refresh_policy
+    lib = _library(tmp_path, [])                                   # empty library
+    store = Store(tmp_path / "q.sqlite")
+    store.seed_completed([{"advertiser_id": "AR10000000050", "name": "New Small",
+                           "completed_at": None}])                 # never scraped -> first-time
+    store.set_ad_count("AR10000000050", 40)
+    brand = R._plan_brands(store, NOW, lib)["selected"][0]
+    assert brand["ad_count"] == 40
+    assert refresh_policy._expected_creatives(brand) == 40          # first scrape estimate = real count, not 1500
+
+
+def test_plan_brands_skips_giant_skip_ids(tmp_path, monkeypatch):
+    from add_brand import Store
+    monkeypatch.setattr(R.mini_config, "GIANT_SKIP_IDS", {"AR10000000099"})
+    lib = _library(tmp_path, [])
+    store = Store(tmp_path / "q.sqlite")
+    store.seed_completed([{"advertiser_id": "AR10000000099", "name": "Giant", "completed_at": None},
+                          {"advertiser_id": "AR10000000098", "name": "Keep", "completed_at": None}])
+    ids = [b["advertiser_id"] for b in R._plan_brands(store, NOW, lib)["selected"]]
+    assert ids == ["AR10000000098"]                                # the giant is never scraped
+
+
+def test_mark_partial_on_block_flags_resume(tmp_path, monkeypatch):
+    from add_brand import Store
+    monkeypatch.setattr(R.mini_config, "EXPORTS_DIR", tmp_path / "exports")
+    store = Store(tmp_path / "q.sqlite")
+    store.seed_completed([{"advertiser_id": "AR10000000060", "name": "Blocked Co", "completed_at": 1700000000.0}])
+    brand = {"advertiser_id": "AR10000000060", "name": "Blocked Co"}
+    R._mark_partial_on_block(brand, store)
+    row = next(r for r in store.list() if r["advertiser_id"] == "AR10000000060")
+    assert row["state"] == "partial"                               # resumes next night
+    import collect_all, json as _json
+    sp = (tmp_path / "exports" / collect_all.slugify("Blocked Co") / "summary.json")
+    assert _json.loads(sp.read_text(encoding="utf-8"))["status"] == "partial"  # resume mode, not re-list
+
+
 def test_ad_count_by_advertiser_sums_creative_counts(tmp_path):
     lib = _library(tmp_path, [
         {"advertiser": {"google_advertiser_id": "AR10000000001", "name": "Co"},

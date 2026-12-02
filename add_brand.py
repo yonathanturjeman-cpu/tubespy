@@ -46,12 +46,23 @@ class Store:
               advertiser_id TEXT PRIMARY KEY, source_domain TEXT, priority INTEGER NOT NULL DEFAULT 0,
               reason TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, at REAL NOT NULL);
             ''')
+            # Migration: add ad_count (real ad count from the discovery check / scrape) to
+            # an existing brands table so the planner estimates from real numbers, not 1500.
+            if 'ad_count' not in {r[1] for r in db.execute('PRAGMA table_info(brands)')}:
+                db.execute('ALTER TABLE brands ADD COLUMN ad_count INTEGER')
     def connect(self):
         db=sqlite3.connect(self.path, timeout=30); db.row_factory=sqlite3.Row
         return db
     def list(self):
         with self.connect() as db:
-            return [dict(row) for row in db.execute('SELECT advertiser_id,name,url,state,created_at,attempted_at,completed_at,message FROM brands ORDER BY created_at')]
+            return [dict(row) for row in db.execute('SELECT advertiser_id,name,url,state,created_at,attempted_at,completed_at,message,ad_count FROM brands ORDER BY created_at')]
+    def set_ad_count(self, advertiser_id, ad_count):
+        # Save the real ad count (from the discovery check or a scrape) so the planner
+        # estimates from it instead of assuming 1500, and small new brands sort first.
+        if advertiser_id is None or ad_count is None:
+            return
+        with self.connect() as db:
+            db.execute('UPDATE brands SET ad_count=? WHERE advertiser_id=?', (int(ad_count), advertiser_id))
     def submit(self, payload, visitor, trusted=False):
         item=validate(payload); now=time.time()
         visitor=hashlib.sha256(visitor.encode()).hexdigest()

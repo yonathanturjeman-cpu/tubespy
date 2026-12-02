@@ -72,6 +72,13 @@ MAX_AD_PAGES_PER_RUN = int(os.environ.get("TUBESPY_MAX_AD_PAGES_PER_RUN", "300")
 # OPTIONAL extra cap on how many brands a single run may touch. 0 = off (the ad-page
 # budget is the limiter); set e.g. 1 for the strict one-brand-a-night mode.
 MAX_BRANDS_PER_RUN = int(os.environ.get("TUBESPY_MAX_BRANDS_PER_RUN", "0"))
+# Huge brands (e.g. 20,000 ads) are NOT skipped: above this ad count we list and scrape
+# only the newest MAX_ADS_PER_BRAND, so a giant catalogue is bounded instead of taking
+# a year. 0 for the threshold = never cap.
+HUGE_BRAND_ADS_THRESHOLD = int(os.environ.get("TUBESPY_HUGE_BRAND_ADS", "2000"))
+MAX_ADS_PER_BRAND = int(os.environ.get("TUBESPY_MAX_ADS_PER_BRAND", "500"))
+# True giants we never scrape at all: advertiser IDs (AR...), comma-separated.
+GIANT_SKIP_IDS = {s.strip() for s in os.environ.get("TUBESPY_GIANT_SKIP_IDS", "").split(",") if s.strip()}
 PER_CREATIVE_SECONDS = float(os.environ.get("TUBESPY_PER_CREATIVE_SECONDS", "1.3"))
 # Stop the whole night after this many Google "too many requests" (429) hits,
 # counting even the ones the scraper retries per ad.

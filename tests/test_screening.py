@@ -183,6 +183,20 @@ def test_failed_check_is_retried_not_counted_as_under_min_ads():
     assert out["queued_order"] == ["ARgood"]
 
 
+def test_giant_skip_list_is_a_free_reject():
+    # the owner's explicit true-giant skip list drops an advertiser before any probe/Haiku
+    candidates = [
+        {"advertiser_id": "ARgiant", "name": "Whatever"},
+        {"advertiser_id": "ARgood", "name": "Good Gear"},
+    ]
+    probe = _probe(ARgood=OK)
+    out = S.screen_candidates(candidates, probe, _classify({"Good Gear": _v(9, fit=True)}),
+                              giant_skip={"ARgiant"})
+    assert out["queued_order"] == ["ARgood"]
+    assert {r["advertiser_id"]: r["reason"] for r in out["skipped"]} == {"ARgiant": "giant-skip"}
+    assert "ARgiant" not in probe.calls           # free reject: never probed
+
+
 def test_probe_error_detail_surfaces_as_the_check_failed_reason():
     # the live probe loop stores {"probe_error": detail}; screen_candidates must carry
     # that real cause into the retry entry (Henry's #1: log the real reason).

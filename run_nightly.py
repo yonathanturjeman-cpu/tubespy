@@ -130,10 +130,17 @@ def _plan_brands(store, now_local: datetime, lib_path: Path | None = None):
         if row.get("state") == "inactive":
             continue
         aid = row.get("advertiser_id")
+        if aid in mini_config.GIANT_SKIP_IDS:        # owner's true-giant skip list: never scrape
+            continue
+        # Prefer the library's real creative count; fall back to the count the discovery
+        # check saved in the store (so a new brand estimates from 27-300, not 1500).
+        count = ad_count.get(aid)
+        if count is None:
+            count = row.get("ad_count")
         brands.append({"advertiser_id": aid,
                        "name": row.get("name"), "transparency_url": row.get("url"),
                        "last_scraped_at": row.get("completed_at"),
-                       "last_ad_at": last_ad.get(aid), "ad_count": ad_count.get(aid),
+                       "last_ad_at": last_ad.get(aid), "ad_count": count,
                        "resuming": row.get("state") == "partial"})
     plan = refresh_policy.plan_run(brands, now_ts,
                                    budget_s=mini_config.NIGHTLY_BUDGET_SECONDS,
@@ -204,16 +211,24 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
                 name, url = brand.get("name"), brand.get("transparency_url")
                 if not (name and url):
                     continue
+                # Huge brands aren't skipped: above the threshold we list/scrape only the
+                # newest MAX_ADS_PER_BRAND so a 20,000-ad catalogue is bounded.
+                max_ads = _max_ads_for(brand.get("ad_count"))
+                if max_ads:
+                    log.info("scrape: %s is huge (%s ads) -> newest %d only", name, brand.get("ad_count"), max_ads)
                 log.info("scrape: %s", name)
                 try:
                     with collect_all.google_lock("scrape:" + collect_all.slugify(name)):
                         summary = await collect_all.collect_advertiser(
-                            RestrictedBrowser(browser), {"name": name, "transparency_url": url}, mini_config.SCRAPE_CONCURRENCY)
+                            RestrictedBrowser(browser), {"name": name, "transparency_url": url},
+                            mini_config.SCRAPE_CONCURRENCY, max_ads=max_ads)
                 except collect_all.RateLimitExceeded as exc:
                     report["blocked"] = True
+                    _mark_partial_on_block(brand, store)   # resume where it stopped, don't re-list
                     raise nightly.NightBlocked(f"429 threshold reached while scraping {name}: {exc}")
                 if nightly.is_block_signal(summary):
                     report["blocked"] = True
+                    _mark_partial_on_block(brand, store)
                     raise nightly.NightBlocked(f"Google block while scraping {name}: {summary.get('reason') or summary.get('status')}")
                 # Build this brand's videos into library.json now. A PARTIAL run (stopped
                 # by the ad-page budget) keeps its progress but stays due so it resumes
@@ -294,6 +309,45 @@ def _log_step_summary(report: dict) -> None:
     log.info("STEP discovery   | %s", j(report.get("discovery")))
     log.info("STEP suggestions | %s", j(report.get("suggestions")))
     log.info("STEP publish     | %s", j(report.get("published")))
+
+
+def _max_ads_for(ad_count) -> int | None:
+    """Newest-N cap for a huge brand: MAX_ADS_PER_BRAND when the ad count is over the
+    threshold, else None (scrape all). Threshold 0 disables capping."""
+    t = mini_config.HUGE_BRAND_ADS_THRESHOLD
+    if t and ad_count and ad_count > t:
+        return mini_config.MAX_ADS_PER_BRAND
+    return None
+
+
+def _mark_partial_on_block(brand: dict, store) -> None:
+    """A Google block mid-scrape: mark the brand 'partial' (status + store state) so the
+    next night RESUMES where it stopped instead of re-listing all its ads. Progress is
+    already saved incrementally in the raw export; this just flags it to resume."""
+    import collect_all
+    slug = collect_all.slugify(brand.get("name") or "")
+    out = mini_config.EXPORTS_DIR / slug
+    try:
+        sp = out / "summary.json"
+        data = {}
+        if sp.exists():
+            try:
+                data = json.loads(sp.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+        data.update({"status": "partial", "truncated": True, "stopped_by_block": True})
+        out.mkdir(parents=True, exist_ok=True)
+        sp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:
+        log.warning("block-resume: could not flag %s partial: %s", brand.get("name"), exc)
+    store_id = brand.get("advertiser_id")
+    if store_id:
+        try:
+            with store.connect() as db:
+                db.execute("UPDATE brands SET state='partial', message=? WHERE advertiser_id=?",
+                           ("Stopped by a Google block; resumes next night.", store_id))
+        except Exception as exc:
+            log.warning("block-resume: could not mark %s partial in store: %s", store_id, exc)
 
 
 def _integrate_brand(brand: dict, now_local: datetime, lib_path: Path, store, complete: bool = True) -> dict:
@@ -425,10 +479,15 @@ async def _discover_and_screen(context, store, lib_path, prio, now_local) -> dic
         finally:
             await pg.close()
     screened = screening.screen_candidates(to_check, lambda a: probes.get(a, {}),
-                                           screening.classify_with_haiku, junk=junk)
+                                           screening.classify_with_haiku, junk=junk,
+                                           giant_skip=mini_config.GIANT_SKIP_IDS)
     passed_ids = [p["advertiser_id"] for p in screened["passed"]]
     queued = discovery.queue_new_advertisers(store, passed_ids,
                                              name_fn=lambda a: next((p.get("name") for p in screened["passed"] if p["advertiser_id"] == a), a))
+    # Save each queued brand's real ad count so the planner estimates from it (and the
+    # scraper caps a huge one to the newest N) instead of assuming 1500.
+    for p in screened["passed"]:
+        store.set_ad_count(p["advertiser_id"], p.get("us_video_ads"))
     # failed checks -> retry next night (bumps the attempt count); resolved candidates
     # (passed or permanently skipped) leave the queue.
     store.queue_discovery([{**r, "reason": "check-failed"} for r in screened["retry"]], attempted=True)

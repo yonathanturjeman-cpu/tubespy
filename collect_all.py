@@ -195,6 +195,30 @@ def _consume_ad_pages(n: int) -> None:
     _ad_pages_opened += max(0, n)
 
 
+def _parse_count(text) -> int | None:
+    """'27' / '5K' / '2.5K' / '1,120' -> int, for the huge-brand self-cap."""
+    if not text:
+        return None
+    m = re.match(r"\s*([\d,.]+)\s*([KMB]?)", str(text), re.I)
+    if not m:
+        return None
+    try:
+        value = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    return int(value * {"": 1, "K": 1_000, "M": 1_000_000, "B": 1_000_000_000}[m.group(2).upper()])
+
+
+def _huge_threshold() -> int:
+    import os
+    return int(os.environ.get("TUBESPY_HUGE_BRAND_ADS", "2000") or "0")
+
+
+def _max_ads_per_brand() -> int:
+    import os
+    return int(os.environ.get("TUBESPY_MAX_ADS_PER_BRAND", "500") or "0")
+
+
 async def resolve_preview_js(context, targets: dict[str, str], limit: int = 4,
                              landing_out: dict[str, str] | None = None) -> dict[str, list[str]]:
     """Fetch each creative's own preview script; it names the YouTube poster/video ID.
@@ -290,13 +314,25 @@ async def detail_frame_ids(page) -> set[str]:
     return ids
 
 
-async def collect_creative_urls(page, source_url: str) -> tuple[list[str], dict[str, Any]]:
+async def collect_creative_urls(page, source_url: str, max_ads: int | None = None) -> tuple[list[str], dict[str, Any]]:
+    """List an advertiser's creative URLs, NEWEST FIRST. For a huge brand, pass max_ads
+    to stop after the newest N (so a 20,000-ad catalogue is bounded, not scraped whole).
+    Listing also stops when the nightly Google-request budget is spent, and the RPC pages
+    it fetched are counted toward that budget."""
     normalized = normalize_source_url(source_url)
     await page.goto(normalized, wait_until="domcontentloaded", timeout=90_000)
     await page.wait_for_timeout(3_000)
     initial_text = await page.locator("body").inner_text()
-    reported_match = re.search(r"~([\d,.]+[KMB]?)\s+ads", initial_text, re.I)
+    reported_match = re.search(r"~?\s*([\d][\d,.]*[KMB]?)\s+ads\b", initial_text, re.I)  # tilde optional
     reported = reported_match.group(1) if reported_match else None
+    # Self-cap: if this advertiser reports more than the huge-brand threshold, list only
+    # the newest N even when the caller passed no max_ads (e.g. a brand queued before its
+    # ad count was known) -- so a 20,000-ad catalogue never lists/scrapes whole.
+    reported_n = _parse_count(reported)
+    cap_per_brand = _max_ads_per_brand()
+    threshold = _huge_threshold()
+    if reported_n and threshold and reported_n > threshold and cap_per_brand:
+        max_ads = cap_per_brand if not max_ads else min(max_ads, cap_per_brand)
     source_path = urlparse(normalized).path
     targets = [normalized]
     if not ADVERTISER_RE.search(source_path):
@@ -309,7 +345,7 @@ async def collect_creative_urls(page, source_url: str) -> tuple[list[str], dict[
             for advertiser_id in advertiser_ids
         ]
 
-    collected: set[str] = set()
+    collected: dict[str, None] = {}        # insertion-ordered (newest first), for the max_ads cap
     resolved_ids: set[str] = set()
     grid_videos: dict[str, set[str]] = {}
     preview_js: dict[str, str] = {}
@@ -338,10 +374,14 @@ async def collect_creative_urls(page, source_url: str) -> tuple[list[str], dict[
                     url = canonical_creative_url(href)
                 except ValueError:
                     continue
-                collected.add(url)
+                collected.setdefault(url, None)
                 match = CREATIVE_RE.search(url)
                 if match:
                     resolved_ids.add(match.group(1))
+            if max_ads and len(collected) >= max_ads:
+                break                                  # huge brand: the newest N is enough
+            if ad_pages_remaining() <= 0:
+                break                                  # nightly Google budget spent; resume next night
             if len(collected) == last:
                 stable += 1
             else:
@@ -362,7 +402,13 @@ async def collect_creative_urls(page, source_url: str) -> tuple[list[str], dict[
     await page.wait_for_timeout(1_000)
     for body in pending_bodies:
         preview_js.update(parse_search_creatives(body))
-    return sorted(collected), {
+    # Count the listing's Google requests (each captured SearchCreatives RPC page) toward
+    # the nightly budget, so listing -- not just ad pages -- is throttled.
+    _consume_ad_pages(len(pending_bodies))
+    urls = list(collected)                               # newest first
+    if max_ads:
+        urls = urls[:max_ads]
+    return urls, {
         "grid_video_ids": {url: sorted(ids) for url, ids in grid_videos.items()},
         "preview_js": preview_js,
         "reported_ads": reported,
@@ -370,6 +416,7 @@ async def collect_creative_urls(page, source_url: str) -> tuple[list[str], dict[
         "resolved_targets": targets,
         "scroll_rounds": rounds,
         "stable": all_stable,
+        "capped_to": max_ads if (max_ads and len(collected) > max_ads) else None,
     }
 
 
@@ -637,7 +684,7 @@ def _api_stats_update(out: Path, prior: dict[str, Any], api_key: str | None) -> 
     stats_path.write_text("".join(json.dumps(value, ensure_ascii=False) + "\n" for value in stats), encoding="utf-8")
 
 
-async def collect_advertiser(browser, item: dict[str, Any], concurrency: int) -> dict[str, Any]:
+async def collect_advertiser(browser, item: dict[str, Any], concurrency: int, max_ads: int | None = None) -> dict[str, Any]:
     name = item["name"]
     slug = slugify(name)
     out = RAW / slug
@@ -666,14 +713,14 @@ async def collect_advertiser(browser, item: dict[str, Any], concurrency: int) ->
         # REFRESH a previously completed brand: RE-LIST its ads and open only the NEW
         # ones. (Reusing the saved list without re-listing meant a refresh never
         # discovered new ads -- the brand looked unchanged forever.)
-        listed, discovery = await collect_creative_urls(page, item["transparency_url"])
+        listed, discovery = await collect_creative_urls(page, item["transparency_url"], max_ads=max_ads)
         urls, new_urls = merge_refreshed_creatives(existing_urls, listed)
         if discovery is not None:
             discovery["new_creatives"] = len(new_urls)
         write_json(out / "creative_urls.json", urls)
     else:
         # FRESH: first listing.
-        urls, discovery = await collect_creative_urls(page, item["transparency_url"])
+        urls, discovery = await collect_creative_urls(page, item["transparency_url"], max_ads=max_ads)
         write_json(out / "creative_urls.json", urls)
     await page.close()
     if not urls:

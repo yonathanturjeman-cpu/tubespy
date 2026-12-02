@@ -32,6 +32,15 @@ def test_budget_truncation_arithmetic(monkeypatch):
     assert truncated and (len(pending_all) - len(pending)) == 2   # two resume next night
 
 
+def test_parse_count_for_the_huge_brand_self_cap():
+    assert C._parse_count("27") == 27
+    assert C._parse_count("5K") == 5000
+    assert C._parse_count("2.5K") == 2500
+    assert C._parse_count("1,120") == 1120
+    assert C._parse_count("3M") == 3_000_000
+    assert C._parse_count(None) is None and C._parse_count("") is None
+
+
 def test_merge_refreshed_creatives_appends_only_new_ads():
     existing = ["a", "b", "c"]
     listed = ["b", "c", "d", "e"]                 # d, e are new; a dropped from the live grid but kept

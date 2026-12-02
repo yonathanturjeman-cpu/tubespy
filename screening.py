@@ -179,7 +179,8 @@ def screen_candidates(candidates: list[dict], probe_fn, classify_fn,
                       min_ads: int = MIN_US_VIDEO_ADS,
                       max_idle_days: int = MAX_IDLE_DAYS,
                       min_english: int = MIN_ENGLISH_SAMPLES,
-                      junk: set[str] | None = None) -> dict:
+                      junk: set[str] | None = None,
+                      giant_skip: set[str] | None = None) -> dict:
     """Screen candidate advertisers BEFORE any scrape. Pure: probe_fn(advertiser_id)
     -> {us_video_ads, days_since_active, samples:[{video_id,title,thumbnail_url}]} and
     classify_fn(name, samples) -> {english_count, languages, product_type, fit, reason}
@@ -199,6 +200,7 @@ def screen_candidates(candidates: list[dict], probe_fn, classify_fn,
     checks run first, so we never probe or call Haiku for a free reject. The QUEUE order
     is Used/Suggested source first, then good fit first."""
     junk = junk or set()
+    giant_skip = giant_skip or set()
     passed: list[dict] = []
     skipped: list[dict] = []
     retry: list[dict] = []
@@ -221,6 +223,8 @@ def screen_candidates(candidates: list[dict], probe_fn, classify_fn,
     for cand in _ordered(candidates):
         name = cand.get("name") or cand.get("advertiser_id") or ""
         # (4) free rejects first -- never spend a probe or a Haiku call on these
+        if cand.get("advertiser_id") in giant_skip:
+            skip(cand, "giant-skip"); continue        # owner's explicit skip list of true giants
         if junk_domains.is_junk(cand.get("source_domain"), junk):
             skip(cand, "junk-domain"); continue
         if own_brands.is_own_brand_name(name):
