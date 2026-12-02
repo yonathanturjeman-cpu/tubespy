@@ -69,6 +69,19 @@ def _expected_creatives(brand: dict) -> int:
     return 1500 if not brand.get("last_scraped_at") else 80
 
 
+def _planned_pages(brand: dict, est_pages: int, max_ad_pages: int) -> int:
+    """How many ad pages tonight's plan should reserve for this brand. A resuming
+    (partly-done) brand is capped at min(its unread ads, HALF the nightly budget) --
+    the scraper limits a partial brand to half the budget, so counting it by its full
+    ad count would reserve the whole budget and starve small brands."""
+    if not brand.get("resuming"):
+        return est_pages
+    unread = brand.get("unread")
+    base = unread if unread is not None else est_pages
+    half = (max_ad_pages // 2) if max_ad_pages else 0
+    return min(base, half) if half else base
+
+
 def plan_run(brands, now_ts, *, budget_s=None, per_creative_s=None,
              max_new=None, max_brands=None, max_ad_pages=None, expected_fn=None):
     """Pick the brands to scrape tonight. Returns {'selected','deferred',
@@ -101,7 +114,7 @@ def plan_run(brands, now_ts, *, budget_s=None, per_creative_s=None,
         first_time = not b.get("last_scraped_at")
         if first_time and new_count >= max_new:
             continue  # protect the IP: cap costly first-time scrapes per run
-        e = est(b)
+        e = _planned_pages(b, est(b), max_ad_pages)
         if selected and (pages + e) * per > budget_s:
             continue  # doesn't fit tonight's wall-clock; try a smaller one, else defer
         selected.append(b)

@@ -71,6 +71,32 @@ def test_merge_discovery_candidates_prefers_pending_dedupes_and_excludes():
     assert next(c for c in out if c["advertiser_id"] == "ARwait")["source_domain"] == "w.com"
 
 
+def test_unread_for_brand_reads_pending_from_summary(tmp_path, monkeypatch):
+    import collect_all
+    monkeypatch.setattr(R.mini_config, "EXPORTS_DIR", tmp_path / "exports")
+    out = tmp_path / "exports" / collect_all.slugify("Part Co")
+    out.mkdir(parents=True)
+    (out / "summary.json").write_text('{"status": "partial", "pending_creatives": 1200}', encoding="utf-8")
+    assert R._unread_for_brand("Part Co") == 1200
+    assert R._unread_for_brand("No Such Brand") is None       # no summary -> unknown
+
+
+def test_plan_brands_feeds_unread_for_a_partial_brand(tmp_path, monkeypatch):
+    from add_brand import Store
+    import collect_all
+    monkeypatch.setattr(R.mini_config, "EXPORTS_DIR", tmp_path / "exports")
+    lib = _library(tmp_path, [])
+    store = Store(tmp_path / "q.sqlite")
+    store.seed_completed([{"advertiser_id": "AR10000000070", "name": "Part Co", "completed_at": None}])
+    with store.connect() as db:                               # make it partial (resuming)
+        db.execute("UPDATE brands SET state='partial' WHERE advertiser_id='AR10000000070'")
+    out = tmp_path / "exports" / collect_all.slugify("Part Co")
+    out.mkdir(parents=True)
+    (out / "summary.json").write_text('{"pending_creatives": 900}', encoding="utf-8")
+    b = R._plan_brands(store, NOW, lib)["selected"][0]
+    assert b["resuming"] is True and b["unread"] == 900
+
+
 def test_max_ads_for_caps_only_huge_brands():
     assert R._max_ads_for(20000) == R.mini_config.MAX_ADS_PER_BRAND   # huge -> newest N
     assert R._max_ads_for(300) is None                                # normal brand -> scrape all

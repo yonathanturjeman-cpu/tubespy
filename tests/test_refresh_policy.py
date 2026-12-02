@@ -75,6 +75,29 @@ def test_plan_run_orders_overdue_then_smallest():
     assert [b["advertiser_id"] for b in plan["selected"]] == ["overdue_small", "overdue_big", "recent_small"]
 
 
+def test_resuming_brand_planned_at_min_unread_half_budget_lets_small_brands_in():
+    # a partly-done brand (full ad count 2105) with 1000 unread, plus two small brands.
+    # The scraper caps a partial brand at half the ad-page budget, so the planner must
+    # reserve only min(unread, half)=150 for it -- leaving room for the small brands.
+    partial = {**brand("partial", last_ad=NOW), "resuming": True, "ad_count": 2105, "unread": 1000}
+    brands = [partial,
+              brand("s1", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=10),
+              brand("s2", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=10)]
+    plan = rp.plan_run(brands, NOW, budget_s=10 ** 9, per_creative_s=1.0,
+                       max_new=99, max_brands=0, max_ad_pages=300)
+    ids = [b["advertiser_id"] for b in plan["selected"]]
+    assert ids[0] == "partial"                      # resumes first
+    assert "s1" in ids and "s2" in ids              # small brands still fit the same night
+
+
+def test_resuming_brand_without_unread_still_capped_at_half_budget():
+    partial = {**brand("partial", last_ad=NOW), "resuming": True, "ad_count": 5000}   # no unread known
+    assert rp._planned_pages(partial, rp._expected_creatives(partial), 300) == 150     # capped at half
+    # a non-resuming brand is unchanged (its full estimate)
+    normal = brand("n", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=400)
+    assert rp._planned_pages(normal, rp._expected_creatives(normal), 300) == 400
+
+
 def test_plan_run_resumes_a_partial_brand_first():
     brands = [
         brand("small_overdue", last_scraped=NOW - 40 * DAY, last_ad=NOW, expected=10),

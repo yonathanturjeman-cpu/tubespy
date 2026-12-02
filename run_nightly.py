@@ -96,6 +96,18 @@ def _last_ad_at_by_advertiser(lib_path: Path) -> dict:
     return out
 
 
+def _unread_for_brand(name) -> int | None:
+    """Ad pages still pending for a partly-done brand, from its last run's summary
+    (pending_creatives). None when unknown (the planner then falls back to the estimate)."""
+    import collect_all
+    sp = mini_config.EXPORTS_DIR / collect_all.slugify(name or "") / "summary.json"
+    try:
+        value = json.loads(sp.read_text(encoding="utf-8")).get("pending_creatives")
+        return int(value) if value is not None else None
+    except Exception:
+        return None
+
+
 def _ad_count_by_advertiser(lib_path: Path) -> dict:
     """advertiser_id -> its real ad (creative) count in the library, for a time estimate
     based on real numbers (not a flat guess) and the smallest-first ordering. Uses the
@@ -137,11 +149,15 @@ def _plan_brands(store, now_local: datetime, lib_path: Path | None = None):
         count = ad_count.get(aid)
         if count is None:
             count = row.get("ad_count")
+        resuming = row.get("state") == "partial"
         brands.append({"advertiser_id": aid,
                        "name": row.get("name"), "transparency_url": row.get("url"),
                        "last_scraped_at": row.get("completed_at"),
                        "last_ad_at": last_ad.get(aid), "ad_count": count,
-                       "resuming": row.get("state") == "partial"})
+                       "resuming": resuming,
+                       # unread ads left for a partial brand, so the planner reserves only
+                       # that (capped at half the budget) and other brands still fit tonight.
+                       "unread": _unread_for_brand(row.get("name")) if resuming else None})
     plan = refresh_policy.plan_run(brands, now_ts,
                                    budget_s=mini_config.NIGHTLY_BUDGET_SECONDS,
                                    per_creative_s=mini_config.PER_CREATIVE_SECONDS,
