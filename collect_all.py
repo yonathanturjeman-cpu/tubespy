@@ -8,6 +8,7 @@ import asyncio
 import collections
 import concurrent.futures
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -37,7 +38,13 @@ ADVERTISER_RE = re.compile(r"/advertiser/(AR\d+)")
 
 
 def slugify(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")
+    base = re.sub(r"[^a-z0-9]+", "-", (name or "").casefold()).strip("-")
+    if base:
+        return base
+    # A non-Latin name (e.g. Chinese-only) reduces to an EMPTY slug, so every such brand
+    # shared one folder and overwrote the others. Give it a stable, unique folder from a
+    # hash of the name instead. Latin names are unchanged (same folder as before).
+    return "adv-" + hashlib.sha1((name or "").encode("utf-8")).hexdigest()[:12]
 
 
 def canonical_creative_url(url: str) -> str:
@@ -703,11 +710,20 @@ async def collect_advertiser(browser, item: dict[str, Any], concurrency: int, ma
         except Exception:
             prior_summary = {}
     discovery = None
-    if existing_urls and prior_summary.get("status") == "partial":
+    resuming = bool(existing_urls and prior_summary.get("status") == "partial")
+    if resuming:
         # RESUME an unfinished scrape: keep working the saved list; the ad pages still
         # pending are opened this run. Don't re-list until the brand is finished.
         urls = existing_urls
-        discovery = {"resumed": True}
+        # A partly-done brand whose saved list is over the huge-brand threshold was listed
+        # before the cap existed: cut it to the newest N now, so we don't keep grinding
+        # through a 4,692-ad backlog (lists are newest-first).
+        threshold, cap = _huge_threshold(), _max_ads_per_brand()
+        capped_to = None
+        if threshold and cap and len(urls) > threshold and len(urls) > cap:
+            urls = urls[:cap]
+            capped_to = cap
+        discovery = {"resumed": True, "capped_to": capped_to}
         write_json(out / "creative_urls.json", urls)
     elif existing_urls:
         # REFRESH a previously completed brand: RE-LIST its ads and open only the NEW
@@ -749,6 +765,11 @@ async def collect_advertiser(browser, item: dict[str, Any], concurrency: int, ma
     # Per-run ad-page budget: open at most this many detail pages this run; the rest
     # stay pending and resume next night. Each opened page is counted night-wide.
     remaining = ad_pages_remaining()
+    # A resuming (partly-done) brand may use at most HALF the nightly budget, so small
+    # brands still get scraped the same night instead of a big one hogging it.
+    half = _max_ad_pages() // 2
+    if resuming and half > 0:
+        remaining = min(remaining, half)
     pending = pending_all[:remaining]
     truncated = len(pending) < len(pending_all)
     _consume_ad_pages(len(pending))

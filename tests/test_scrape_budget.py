@@ -1,5 +1,68 @@
-"""Per-run ad-page budget (item 2) and the refresh re-list merge (item 3 core)."""
+"""Per-run ad-page budget, refresh re-list merge, non-Latin slug, and resume capping."""
+import asyncio
+import json
+
 import collect_all as C
+
+
+def test_slugify_non_latin_names_get_stable_unique_folders():
+    assert C.slugify("HONGKONG GOBLIN") == "hongkong-goblin"        # Latin names unchanged
+    a = C.slugify("武汉市瑞旺丰商贸有限公司")
+    b = C.slugify("甘肃韵浩商贸有限公司")
+    assert a.startswith("adv-") and b.startswith("adv-")
+    assert a != b                                                   # different names -> different folders
+    assert C.slugify("武汉市瑞旺丰商贸有限公司") == a                 # same name -> same folder (stable)
+    assert C.slugify("") .startswith("adv-")                        # empty name still gets a folder
+
+
+def _fake_browser():
+    class FakePage:
+        def on(self, *a): pass
+        async def goto(self, *a, **k): pass
+        async def close(self): pass
+    class FakeCtx:
+        async def new_page(self): return FakePage()
+        async def close(self): pass
+    class FakeBrowser:
+        async def new_context(self, **k): return FakeCtx()
+    return FakeBrowser()
+
+
+def test_resume_cuts_huge_saved_list_and_uses_half_the_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(C, "RAW", tmp_path)
+    monkeypatch.setenv("TUBESPY_MAX_AD_PAGES_PER_RUN", "300")
+    monkeypatch.setenv("TUBESPY_HUGE_BRAND_ADS", "2000")
+    monkeypatch.setenv("TUBESPY_MAX_ADS_PER_BRAND", "500")
+    C.reset_ad_pages()
+
+    name = "Huge Co"
+    out = tmp_path / C.slugify(name)
+    out.mkdir(parents=True)
+    aid = "AR15438241099155505153"
+    urls = [f"https://adstransparency.google.com/advertiser/{aid}/creative/CR{i:05d}" for i in range(3000)]
+    C.write_json(out / "creative_urls.json", urls)
+    (out / "summary.json").write_text(json.dumps({"status": "partial"}), encoding="utf-8")
+    (out / "creative_video_results.jsonl").write_text("", encoding="utf-8")   # nothing read yet
+
+    calls = []
+    async def fake_extract_one(context, url, index, sem):
+        calls.append(url)
+        return {"index": index, "creative_url": url, "video_ids": [f"vid{index:05d}aa"],
+                "variation_count": 1, "last_shown": None, "error": None}
+    monkeypatch.setattr(C, "extract_one", fake_extract_one)
+    monkeypatch.setattr(C, "_youtube_api_key", lambda: None)
+    monkeypatch.setattr(C, "_api_stats_update", lambda *a, **k: None)
+    monkeypatch.setattr(C, "fetch_youtube",
+                        lambda vid, u: {"video_id": vid, "title": "t", "views": 1, "length_seconds": 100, "error": None})
+
+    summary = asyncio.run(C.collect_advertiser(
+        _fake_browser(), {"name": name, "transparency_url": f"https://adstransparency.google.com/advertiser/{aid}"}, 2))
+
+    saved = json.loads((out / "creative_urls.json").read_text(encoding="utf-8"))
+    assert len(saved) == 500                        # item 2: huge saved list cut to the newest 500
+    assert len(calls) == 150                         # item 3: at most half the 300-page budget this run
+    assert summary["status"] == "partial"            # still pending -> resumes next night
+    assert summary["pending_creatives"] == 350       # 500 - 150
 
 
 def test_ad_pages_budget_resets_counts_and_caps(monkeypatch):
