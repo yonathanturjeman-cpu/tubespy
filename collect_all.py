@@ -71,19 +71,52 @@ def normalize_source_url(url: str) -> str:
     return urlunparse(("https", parsed.hostname, parsed.path, "", urlencode(query), ""))
 
 
-def read_existing_creatives(path: Path) -> list[str]:
+def _creative_file(path: Path) -> tuple[list, str | None]:
+    """(raw url list, order) from creative_urls.json. `order` is 'newest_first' ONLY when
+    the file (written by the new lister) says so; an old plain-array file is unmarked, so
+    we must NOT assume its order is newest-first."""
     if not path.exists():
-        return []
-    value = json.loads(path.read_text(encoding="utf-8"))
+        return [], None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return [], None
     if isinstance(value, list):
-        raw = value
-    elif isinstance(value, dict) and isinstance(value.get("creative_urls"), list):
-        raw = value["creative_urls"]
-    elif isinstance(value, dict) and isinstance(value.get("creatives"), list):
-        raw = [item.get("url") or item.get("creative_url") or item.get("observed_href") for item in value["creatives"]]
-    else:
-        return []
-    return sorted({canonical_creative_url(item) for item in raw if isinstance(item, str) and CREATIVE_RE.search(item)})
+        return value, None
+    if isinstance(value, dict) and isinstance(value.get("creative_urls"), list):
+        return value["creative_urls"], value.get("order")
+    if isinstance(value, dict) and isinstance(value.get("creatives"), list):
+        return [item.get("url") or item.get("creative_url") or item.get("observed_href") for item in value["creatives"]], value.get("order")
+    return [], None
+
+
+def read_creative_order(path: Path) -> str | None:
+    """How the saved list is sorted: 'newest_first' (new lister) or None (old/unsorted)."""
+    return _creative_file(Path(path))[1]
+
+
+def read_existing_creatives(path: Path) -> list[str]:
+    raw, order = _creative_file(Path(path))
+    urls, seen = [], set()
+    for item in raw:
+        if isinstance(item, str) and CREATIVE_RE.search(item):
+            try:
+                u = canonical_creative_url(item)
+            except ValueError:
+                continue
+            if u not in seen:
+                seen.add(u)
+                urls.append(u)
+    # A list the new lister marked newest-first keeps its order; anything else (an old,
+    # unmarked list) is treated as unsorted and returned stably sorted, as before.
+    return urls if order == "newest_first" else sorted(seen)
+
+
+def write_creative_urls(path: Path, urls: list[str], order: str | None = None) -> None:
+    """Save the creative list, recording how it is sorted so a later resume knows whether
+    it can trust newest-first. A new lister's output is 'newest_first'; a merged/old list
+    is written unmarked (treated as unsorted on read)."""
+    write_json(path, {"order": order, "creative_urls": urls} if order else urls)
 
 
 def merge_refreshed_creatives(existing_urls: list[str], listed_urls: list[str]) -> tuple[list[str], list[str]]:
@@ -712,32 +745,26 @@ async def collect_advertiser(browser, item: dict[str, Any], concurrency: int, ma
     discovery = None
     resuming = bool(existing_urls and prior_summary.get("status") == "partial")
     if resuming:
-        # RESUME an unfinished scrape: keep working the saved list; the ad pages still
-        # pending are opened this run. Don't re-list until the brand is finished.
+        # RESUME an unfinished scrape: keep working the saved list (the huge-brand trim,
+        # which must never drop already-read ads, happens below once `prior` is known).
+        # Don't re-list until the brand is finished.
         urls = existing_urls
-        # A partly-done brand whose saved list is over the huge-brand threshold was listed
-        # before the cap existed: cut it to the newest N now, so we don't keep grinding
-        # through a 4,692-ad backlog (lists are newest-first).
-        threshold, cap = _huge_threshold(), _max_ads_per_brand()
-        capped_to = None
-        if threshold and cap and len(urls) > threshold and len(urls) > cap:
-            urls = urls[:cap]
-            capped_to = cap
-        discovery = {"resumed": True, "capped_to": capped_to}
-        write_json(out / "creative_urls.json", urls)
+        discovery = {"resumed": True}
     elif existing_urls:
         # REFRESH a previously completed brand: RE-LIST its ads and open only the NEW
         # ones. (Reusing the saved list without re-listing meant a refresh never
-        # discovered new ads -- the brand looked unchanged forever.)
+        # discovered new ads -- the brand looked unchanged forever.) The merged list's
+        # order is not cleanly newest-first, so it is written unmarked.
         listed, discovery = await collect_creative_urls(page, item["transparency_url"], max_ads=max_ads)
         urls, new_urls = merge_refreshed_creatives(existing_urls, listed)
         if discovery is not None:
             discovery["new_creatives"] = len(new_urls)
-        write_json(out / "creative_urls.json", urls)
+        write_creative_urls(out / "creative_urls.json", urls)
     else:
-        # FRESH: first listing.
+        # FRESH: first listing, newest-first from the new lister -> mark it so a later
+        # resume can trust the order.
         urls, discovery = await collect_creative_urls(page, item["transparency_url"], max_ads=max_ads)
-        write_json(out / "creative_urls.json", urls)
+        write_creative_urls(out / "creative_urls.json", urls, order="newest_first")
     await page.close()
     if not urls:
         await context.close()
@@ -761,6 +788,25 @@ async def collect_advertiser(browser, item: dict[str, Any], concurrency: int, ma
                           "last_shown": None, "landing_domain": landing_by_url.get(url), "error": None}
     if grid or previews:
         print(json.dumps({"advertiser": name, "fast_resolved": f"{sum(1 for u in urls if u in prior)}/{len(urls)}"}), flush=True)
+
+    # A partly-done brand whose saved list is over the huge-brand threshold was listed
+    # before the cap existed (e.g. GOBLIN: 4,692 saved). Cut it to the cap -- but NEVER
+    # drop an ad that was already read. Keep every read ad; trim only UNREAD ads. If the
+    # read count already meets the cap, drop all unread (the brand then has nothing left
+    # to scrape and completes). Only a list marked newest-first is sliced as "newest".
+    if resuming:
+        threshold, cap = _huge_threshold(), _max_ads_per_brand()
+        if threshold and cap and len(urls) > threshold:
+            read_urls = [u for u in urls if u in prior]        # already read -> never dropped
+            unread_urls = [u for u in urls if u not in prior]
+            if len(read_urls) >= cap:
+                urls = read_urls                               # enough read; drop all unread -> completes
+            else:
+                urls = read_urls + unread_urls[:cap - len(read_urls)]
+            url_set = set(urls)
+            write_creative_urls(out / "creative_urls.json", urls,
+                                order=("newest_first" if read_creative_order(out / "creative_urls.json") == "newest_first" else None))
+
     pending_all = [(index, url) for index, url in enumerate(urls) if url not in prior]
     # Per-run ad-page budget: open at most this many detail pages this run; the rest
     # stay pending and resume next night. Each opened page is counted night-wide.

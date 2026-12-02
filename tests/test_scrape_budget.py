@@ -65,6 +65,53 @@ def test_resume_cuts_huge_saved_list_and_uses_half_the_budget(tmp_path, monkeypa
     assert summary["pending_creatives"] == 350       # 500 - 150
 
 
+def test_resume_trim_never_drops_already_read_ads_goblin(tmp_path, monkeypatch):
+    # GOBLIN: an OLD alphabetical saved list (4,692), 3,263 already read. The cut must
+    # keep EVERY read ad (so the library's ~1,591 videos survive) and, since the read
+    # count is over the cap, drop only the unread and complete the brand.
+    monkeypatch.setattr(C, "RAW", tmp_path)
+    monkeypatch.setenv("TUBESPY_MAX_AD_PAGES_PER_RUN", "300")
+    monkeypatch.setenv("TUBESPY_HUGE_BRAND_ADS", "2000")
+    monkeypatch.setenv("TUBESPY_MAX_ADS_PER_BRAND", "500")
+    C.reset_ad_pages()
+
+    name = "HONGKONG GOBLIN"
+    out = tmp_path / C.slugify(name)
+    out.mkdir(parents=True)
+    aid = "AR09919249097783508993"
+    all_urls = [C.canonical_creative_url(f"https://adstransparency.google.com/advertiser/{aid}/creative/CR{i:05d}")
+                for i in range(4692)]
+    # saved by the OLD code: a plain JSON array (no order marker)
+    C.write_json(out / "creative_urls.json", all_urls)
+    (out / "summary.json").write_text(json.dumps({"status": "partial"}), encoding="utf-8")
+    # 3,263 already read (error-free rows in creative_video_results.jsonl)
+    read_urls = all_urls[:3263]
+    (out / "creative_video_results.jsonl").write_text(
+        "".join(json.dumps({"index": i, "creative_url": u, "video_ids": [f"vid{i:05d}aa"],
+                            "variation_count": 1, "last_shown": None, "error": None}) + "\n"
+                for i, u in enumerate(read_urls)), encoding="utf-8")
+
+    calls = []
+    async def fake_extract_one(context, url, index, sem):
+        calls.append(url)
+        return {"index": index, "creative_url": url, "video_ids": [f"new{index:05d}a"],
+                "variation_count": 1, "last_shown": None, "error": None}
+    monkeypatch.setattr(C, "extract_one", fake_extract_one)
+    monkeypatch.setattr(C, "_youtube_api_key", lambda: None)
+    monkeypatch.setattr(C, "_api_stats_update", lambda *a, **k: None)
+    monkeypatch.setattr(C, "fetch_youtube",
+                        lambda vid, u: {"video_id": vid, "title": "t", "views": 1, "length_seconds": 100, "error": None})
+
+    summary = asyncio.run(C.collect_advertiser(
+        _fake_browser(), {"name": name, "transparency_url": f"https://adstransparency.google.com/advertiser/{aid}"}, 2))
+
+    saved = set(C.read_existing_creatives(out / "creative_urls.json"))
+    assert set(read_urls) <= saved                   # EVERY already-read ad is kept (no data loss)
+    assert len(saved) == 3263                         # read kept, unread (1,429) dropped
+    assert calls == []                                # nothing new to open -> no ad pages
+    assert summary["status"] == "complete"            # read count >= cap -> the brand completes
+
+
 def test_ad_pages_budget_resets_counts_and_caps(monkeypatch):
     monkeypatch.setenv("TUBESPY_MAX_AD_PAGES_PER_RUN", "300")
     C.reset_ad_pages()
