@@ -5,6 +5,61 @@ import json
 import collect_all as C
 
 
+async def _noop_sleep(_seconds=0):
+    pass
+
+
+def test_google_budget_unifies_listing_previews_ad_pages(monkeypatch):
+    monkeypatch.setenv("TUBESPY_MAX_AD_PAGES_PER_RUN", "300")
+    monkeypatch.setenv("TUBESPY_MAX_PREVIEWS_PER_RUN", "50")
+    C.reset_ad_pages()
+    assert C.google_counts() == {"listing": 0, "previews": 0, "ad_pages": 0, "total": 0}
+    C._consume_listing(10); C._consume_previews(20); C._consume_ad_pages(30)
+    assert C.google_counts() == {"listing": 10, "previews": 20, "ad_pages": 30, "total": 60}
+    # previews (and listing) count toward the TOTAL budget the planner packs against
+    assert C.ad_pages_remaining() == 300 - 60
+    # preview sub-cap: 50 - 20 = 30 (and well under the 240 total remaining)
+    assert C.previews_remaining() == 30
+    C._consume_previews(30)                      # hit the preview sub-cap
+    assert C.previews_remaining() == 0
+    assert C.ad_pages_remaining() == 300 - 90    # ad pages still have total budget left
+
+
+def test_previews_remaining_is_bounded_by_the_total_budget(monkeypatch):
+    monkeypatch.setenv("TUBESPY_MAX_AD_PAGES_PER_RUN", "10")
+    monkeypatch.setenv("TUBESPY_MAX_PREVIEWS_PER_RUN", "50")
+    C.reset_ad_pages()
+    assert C.previews_remaining() == 10          # total budget (10) < preview sub-cap (50)
+
+
+def test_resolve_preview_js_is_serial_capped_and_counted(monkeypatch):
+    monkeypatch.setenv("TUBESPY_MAX_AD_PAGES_PER_RUN", "300")
+    monkeypatch.setenv("TUBESPY_MAX_PREVIEWS_PER_RUN", "50")
+    monkeypatch.setenv("TUBESPY_PREVIEW_CONCURRENCY", "1")
+    C.reset_ad_pages()
+    inflight = {"now": 0, "max": 0}
+
+    class Resp:
+        status = 200
+        async def text(self): return ""          # parsing result doesn't matter for this test
+
+    class Req:
+        async def get(self, js, timeout=0):
+            inflight["now"] += 1
+            inflight["max"] = max(inflight["max"], inflight["now"])
+            await asyncio.sleep(0)                # yield so a burst would show as max > 1
+            inflight["now"] -= 1
+            return Resp()
+
+    class Ctx:
+        request = Req()
+
+    targets = {f"https://adstransparency.google.com/advertiser/AR1/creative/CR{i:04d}": f"js{i}" for i in range(200)}
+    asyncio.run(C.resolve_preview_js(Ctx(), targets, sleep=_noop_sleep))
+    assert C.google_counts()["previews"] == 50   # capped at the sub-cap, not 200
+    assert inflight["max"] == 1                    # ONE at a time, never a 4-wide burst
+
+
 def test_slugify_non_latin_names_get_stable_unique_folders():
     assert C.slugify("HONGKONG GOBLIN") == "hongkong-goblin"        # Latin names unchanged
     a = C.slugify("武汉市瑞旺丰商贸有限公司")

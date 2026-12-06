@@ -310,6 +310,7 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
     report["published"] = _publish(all_tab, item_states, now_local)
     log.info("published: %s", report["published"])
 
+    report["google"] = collect_all.google_counts()      # listing / previews / ad pages / total
     _log_step_summary(report)
     return report
 
@@ -325,6 +326,9 @@ def _log_step_summary(report: dict) -> None:
     log.info("STEP discovery   | %s", j(report.get("discovery")))
     log.info("STEP suggestions | %s", j(report.get("suggestions")))
     log.info("STEP publish     | %s", j(report.get("published")))
+    g = report.get("google") or {}
+    log.info("GOOGLE requests  | listing=%s previews=%s ad_pages=%s total=%s",
+             g.get("listing"), g.get("previews"), g.get("ad_pages"), g.get("total"))
 
 
 def _max_ads_for(ad_count) -> int | None:
@@ -624,7 +628,9 @@ def main() -> int:
         import asyncio
         report = asyncio.run(_run_async(now_local, deadline, args.dry_run))
     except nightly.NightBlocked as block:
+        import collect_all
         log.error("BLOCK — stopping the whole night: %s", block)
+        log.error("GOOGLE requests at block | %s", collect_all.google_counts())
         return 2
     except Exception:
         log.exception("nightly run failed")

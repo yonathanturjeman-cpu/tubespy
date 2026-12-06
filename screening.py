@@ -414,7 +414,8 @@ async def probe_advertiser(page, advertiser_id: str, meta_fn=None,
         pool_targets = dict(list(targets.items())[:3 * SAMPLE_SIZE])
         newest_ids: list[str] = []
         if pool_targets:
-            resolved = await collect_all.resolve_preview_js(page.context, pool_targets, limit=4)
+            # Serialized + budgeted inside resolve_preview_js (no 4-wide burst).
+            resolved = await collect_all.resolve_preview_js(page.context, pool_targets)
             for creative_url in pool_targets:                         # keep ATC (newest-first) order
                 for vid in resolved.get(creative_url, []):
                     if vid not in newest_ids:

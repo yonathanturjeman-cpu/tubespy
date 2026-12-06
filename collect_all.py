@@ -203,36 +203,87 @@ def note_rate_limit(label: str = "") -> None:
         raise RateLimitExceeded(f"too many requests x{_rate_limit_hits} (429){(' @ ' + label) if label else ''}")
 
 
-# --- Per-run budget of ad detail pages opened one-by-one (each is a live Google page
-# load, the heaviest / most block-prone part of a scrape). When the night's budget is
-# spent, collect_advertiser opens no more ad pages, keeps progress, and the brand
-# resumes next night. Night-wide (shared across brands), reset once per run. ---
-_ad_pages_opened = 0
+# --- Per-run Google-request budget. THREE kinds of live Google request count toward one
+# nightly budget: listing pages (the grid / SearchCreatives RPC), ad-preview downloads,
+# and ad detail pages. Previews also have their own sub-cap. When the total budget (or the
+# preview sub-cap) is spent, the scraper stops that work cleanly, keeps progress, and the
+# brand resumes next night. Night-wide (shared across brands), reset once per run. ---
+_google = {"listing": 0, "previews": 0, "ad_pages": 0}
 
 
 def reset_ad_pages() -> None:
-    global _ad_pages_opened
-    _ad_pages_opened = 0
+    """Reset the whole nightly Google-request budget (listing + previews + ad pages)."""
+    global _google
+    _google = {"listing": 0, "previews": 0, "ad_pages": 0}
 
 
 def ad_pages_opened() -> int:
-    return _ad_pages_opened
+    return _google["ad_pages"]
+
+
+def google_counts() -> dict:
+    """Per-kind request counts plus the total, for the nightly log."""
+    return {**_google, "total": sum(_google.values())}
+
+
+def google_requests() -> int:
+    return sum(_google.values())
+
+
+def _env_int(name: str, default: str) -> int:
+    import os
+    return int(os.environ.get(name, default) or "0")
 
 
 def _max_ad_pages() -> int:
-    import os
-    return int(os.environ.get("TUBESPY_MAX_AD_PAGES_PER_RUN", "300") or "0")
+    # The TOTAL nightly Google-request budget (kept under this env name for compatibility).
+    return _env_int("TUBESPY_MAX_AD_PAGES_PER_RUN", "300")
+
+
+def _max_previews() -> int:
+    return _env_int("TUBESPY_MAX_PREVIEWS_PER_RUN", "50")
+
+
+def budget_remaining() -> int:
+    """Total Google requests still allowed this run. 0 for the max means unlimited."""
+    limit = _max_ad_pages()
+    return (10 ** 9) if limit <= 0 else max(0, limit - google_requests())
 
 
 def ad_pages_remaining() -> int:
-    """How many more ad pages may be opened this run. 0 for the max means unlimited."""
-    limit = _max_ad_pages()
-    return (10 ** 9) if limit <= 0 else max(0, limit - _ad_pages_opened)
+    """How many more ad pages may be opened -- bounded by the total nightly budget."""
+    return budget_remaining()
+
+
+def previews_remaining() -> int:
+    """How many more preview downloads -- the smaller of the preview sub-cap and the total budget."""
+    rem = budget_remaining()
+    mp = _max_previews()
+    cap = (10 ** 9) if mp <= 0 else max(0, mp - _google["previews"])
+    return min(rem, cap)
 
 
 def _consume_ad_pages(n: int) -> None:
-    global _ad_pages_opened
-    _ad_pages_opened += max(0, n)
+    _google["ad_pages"] += max(0, n)
+
+
+def _consume_listing(n: int) -> None:
+    _google["listing"] += max(0, n)
+
+
+def _consume_previews(n: int) -> None:
+    _google["previews"] += max(0, n)
+
+
+def _preview_concurrency() -> int:
+    return max(1, _env_int("TUBESPY_PREVIEW_CONCURRENCY", "1"))
+
+
+def _preview_pause() -> tuple[float, float]:
+    import os
+    lo = float(os.environ.get("TUBESPY_PREVIEW_PAUSE_MIN", "1.0") or "0")
+    hi = float(os.environ.get("TUBESPY_PREVIEW_PAUSE_MAX", "3.0") or "0")
+    return (lo, max(lo, hi))
 
 
 def _parse_count(text) -> int | None:
@@ -259,16 +310,29 @@ def _max_ads_per_brand() -> int:
     return int(os.environ.get("TUBESPY_MAX_ADS_PER_BRAND", "500") or "0")
 
 
-async def resolve_preview_js(context, targets: dict[str, str], limit: int = 4,
-                             landing_out: dict[str, str] | None = None) -> dict[str, list[str]]:
-    """Fetch each creative's own preview script; it names the YouTube poster/video ID.
-    When landing_out is given, also record {creative URL: landing domain} from the same
-    preview bundle (the ad's click-through adurl) -- no extra fetch."""
-    sem = asyncio.Semaphore(limit)
+async def resolve_preview_js(context, targets: dict[str, str], limit: int | None = None,
+                             landing_out: dict[str, str] | None = None, sleep=None) -> dict[str, list[str]]:
+    """Fetch each creative's own preview script (it names the YouTube poster/video ID),
+    ONE AT A TIME by default with a short random pause -- NOT a 4-wide burst, which is what
+    tripped Google's 'unusual traffic' block (Xun Meng did ~462 in 3 minutes). Capped at
+    previews_remaining() (the nightly preview sub-cap and the total Google budget), and each
+    download counts toward that budget. Concurrency and pause are configurable
+    (TUBESPY_PREVIEW_CONCURRENCY, TUBESPY_PREVIEW_PAUSE_MIN/MAX). When landing_out is given,
+    also record {creative URL: landing domain} from the same bundle -- no extra fetch."""
+    import random
+    sleep = sleep or asyncio.sleep
+    budget = previews_remaining()
+    items = list(targets.items())[:budget]      # stop at the preview cap / total budget
+    _consume_previews(len(items))                # count every attempt toward the nightly budget
+    conc = max(1, limit if limit is not None else _preview_concurrency())
+    pmin, pmax = _preview_pause()
+    sem = asyncio.Semaphore(conc)
     out: dict[str, list[str]] = {}
 
     async def one(url: str, js: str) -> None:
         async with sem:
+            if pmax > 0:
+                await sleep(random.uniform(pmin, pmax))    # space the downloads out; never a burst
             for attempt in range(3):
                 try:
                     response = await context.request.get(js, timeout=45_000)
@@ -284,13 +348,13 @@ async def resolve_preview_js(context, targets: dict[str, str], limit: int = 4,
                         return
                     if response.status == 429:
                         note_rate_limit("preview_js")      # may raise RateLimitExceeded
-                        await asyncio.sleep(10 * (attempt + 1))
+                        await sleep(10 * (attempt + 1))
                         continue
                     return
                 except Exception:
-                    await asyncio.sleep(2 + attempt * 2)
+                    await sleep(2 + attempt * 2)
 
-    await asyncio.gather(*(one(url, js) for url, js in targets.items()))
+    await asyncio.gather(*(one(url, js) for url, js in items))
     return out
 
 
@@ -444,7 +508,7 @@ async def collect_creative_urls(page, source_url: str, max_ads: int | None = Non
         preview_js.update(parse_search_creatives(body))
     # Count the listing's Google requests (each captured SearchCreatives RPC page) toward
     # the nightly budget, so listing -- not just ad pages -- is throttled.
-    _consume_ad_pages(len(pending_bodies))
+    _consume_listing(len(pending_bodies))
     urls = list(collected)                               # newest first
     if max_ads:
         urls = urls[:max_ads]

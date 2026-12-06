@@ -66,9 +66,18 @@ NIGHTLY_BUDGET_SECONDS = int(os.environ.get("TUBESPY_BUDGET_SECONDS", str(2 * 36
 SCRAPE_CONCURRENCY = 1                 # one advertiser at a time
 # Max first-time (new) brand scrapes per night (D/I): 5 now; raise to 20 later.
 MAX_NEW_BRANDS_PER_RUN = int(os.environ.get("TUBESPY_MAX_NEW_PER_RUN", "5"))
-# The MAIN per-night throttle is the ad-page budget below; a run keeps scraping the
-# next brand (smallest first, oldest-scraped first) while ad pages and time remain.
+# The MAIN per-night throttle is the Google-request budget below: listing pages, ad-
+# preview downloads AND ad detail pages all count toward it (so a preview burst can no
+# longer sneak past). A run keeps scraping the next brand (smallest first, oldest-scraped
+# first) while the budget and time remain. The planner packs brands against this budget.
 MAX_AD_PAGES_PER_RUN = int(os.environ.get("TUBESPY_MAX_AD_PAGES_PER_RUN", "300"))
+# Ad-preview downloads (resolve_preview_js) were a 4-wide uncounted burst that tripped
+# Google's block. They now run one at a time with a short random pause, count toward the
+# budget above, and have this own sub-cap. Concurrency/pause are configurable.
+MAX_PREVIEWS_PER_RUN = int(os.environ.get("TUBESPY_MAX_PREVIEWS_PER_RUN", "50"))
+PREVIEW_CONCURRENCY = int(os.environ.get("TUBESPY_PREVIEW_CONCURRENCY", "1"))
+PREVIEW_PAUSE_MIN = float(os.environ.get("TUBESPY_PREVIEW_PAUSE_MIN", "1.0"))
+PREVIEW_PAUSE_MAX = float(os.environ.get("TUBESPY_PREVIEW_PAUSE_MAX", "3.0"))
 # OPTIONAL extra cap on how many brands a single run may touch. 0 = off (the ad-page
 # budget is the limiter); set e.g. 1 for the strict one-brand-a-night mode.
 MAX_BRANDS_PER_RUN = int(os.environ.get("TUBESPY_MAX_BRANDS_PER_RUN", "0"))
