@@ -210,9 +210,29 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
         report["plan_only"] = [b.get("name") for b in selected]
         return report
 
-    # 2) SCRAPE (one at a time, under the shared Google lock; stop the night on a block)
     from brand_worker import RestrictedBrowser
     from playwright.async_api import async_playwright
+    import landing_backfill
+    prio = _priority_ids(store)
+    run_discovery = now_local.weekday() == mini_config.DISCOVERY_WEEKDAY
+    report["discovery"] = {"skipped": "not the weekly discovery weekday"} if not run_discovery else {"skipped": "budget/library"}
+
+    # 2) DISCOVERY runs BEFORE the scrape on discovery nights, so it claims its own preview
+    # budget before the scrape spends the shared total Google budget.
+    if run_discovery and _time.monotonic() < deadline and lib_path.exists():
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, executable_path=os.environ.get("CHROME_PATH"))
+            context = await browser.new_context(locale="en-US")
+            try:
+                report["discovery"] = await _discover_and_screen(context, store, lib_path, prio, now_local)
+                log.info("discovery: %s", report["discovery"])
+            except (nightly.NightBlocked, collect_all.RateLimitExceeded) as exc:
+                report["blocked"] = True
+                raise nightly.NightBlocked(str(exc))
+            finally:
+                await context.close(); await browser.close()
+
+    # 3) SCRAPE (one at a time, under the shared Google lock; stop the night on a block)
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True, executable_path=os.environ.get("CHROME_PATH"))
         try:
@@ -260,10 +280,7 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
         finally:
             await browser.close()
 
-    # 3) BACKFILL (tiny slice) + DISCOVERY (once a week on a fixed non-Sunday weekday)
-    import landing_backfill
-    prio = _priority_ids(store)
-    run_discovery = now_local.weekday() == mini_config.DISCOVERY_WEEKDAY
+    # 4) BACKFILL (tiny slice, after the scrape)
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True, executable_path=os.environ.get("CHROME_PATH"))
         context = await browser.new_context(locale="en-US")
@@ -276,18 +293,13 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
                     lib_path, fetch, when=now_local, priority_video_ids=prio,
                     max_per_run=mini_config.BACKFILL_MAX_PER_RUN)
                 log.info("backfill: rate=%d %s", mini_config.BACKFILL_MAX_PER_RUN, report["backfill"])
-            if run_discovery and _time.monotonic() < deadline and lib_path.exists():
-                report["discovery"] = await _discover_and_screen(context, store, lib_path, prio, now_local)
-                log.info("discovery: %s", report["discovery"])
-            else:
-                report["discovery"] = {"skipped": "not the weekly discovery weekday"} if not run_discovery else {"skipped": "budget/library"}
         except (nightly.NightBlocked, collect_all.RateLimitExceeded) as exc:
             report["blocked"] = True
             raise nightly.NightBlocked(str(exc))
         finally:
             await context.close(); await browser.close()
 
-    # 4) SUGGESTIONS
+    # 5) SUGGESTIONS
     # The FULL library the public sees: our advertisers + Liel's shared raw (read-only).
     # Suggestions AND publish both use it, so Suggestions can pick from Liel's brands too.
     all_tab = _merged_all_tab(lib_path, now_local)
@@ -306,7 +318,7 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
             dataset=all_tab)
         log.info("suggestions: %s", report["suggestions"])
 
-    # 5) PUBLISH (full site to OUR preview; never Liel's live page)
+    # 6) PUBLISH (full site to OUR preview; never Liel's live page)
     report["published"] = _publish(all_tab, item_states, now_local)
     log.info("published: %s", report["published"])
 
@@ -327,8 +339,8 @@ def _log_step_summary(report: dict) -> None:
     log.info("STEP suggestions | %s", j(report.get("suggestions")))
     log.info("STEP publish     | %s", j(report.get("published")))
     g = report.get("google") or {}
-    log.info("GOOGLE requests  | listing=%s previews=%s ad_pages=%s total=%s",
-             g.get("listing"), g.get("previews"), g.get("ad_pages"), g.get("total"))
+    log.info("GOOGLE requests  | listing=%s previews=%s discovery_previews=%s ad_pages=%s total=%s",
+             g.get("listing"), g.get("previews"), g.get("discovery_previews"), g.get("ad_pages"), g.get("total"))
 
 
 def _max_ads_for(ad_count) -> int | None:

@@ -13,9 +13,9 @@ def test_google_budget_unifies_listing_previews_ad_pages(monkeypatch):
     monkeypatch.setenv("TUBESPY_MAX_AD_PAGES_PER_RUN", "300")
     monkeypatch.setenv("TUBESPY_MAX_PREVIEWS_PER_RUN", "50")
     C.reset_ad_pages()
-    assert C.google_counts() == {"listing": 0, "previews": 0, "ad_pages": 0, "total": 0}
+    assert C.google_counts() == {"listing": 0, "previews": 0, "discovery_previews": 0, "ad_pages": 0, "total": 0}
     C._consume_listing(10); C._consume_previews(20); C._consume_ad_pages(30)
-    assert C.google_counts() == {"listing": 10, "previews": 20, "ad_pages": 30, "total": 60}
+    assert C.google_counts() == {"listing": 10, "previews": 20, "discovery_previews": 0, "ad_pages": 30, "total": 60}
     # previews (and listing) count toward the TOTAL budget the planner packs against
     assert C.ad_pages_remaining() == 300 - 60
     # preview sub-cap: 50 - 20 = 30 (and well under the 240 total remaining)
@@ -23,6 +23,32 @@ def test_google_budget_unifies_listing_previews_ad_pages(monkeypatch):
     C._consume_previews(30)                      # hit the preview sub-cap
     assert C.previews_remaining() == 0
     assert C.ad_pages_remaining() == 300 - 90    # ad pages still have total budget left
+
+
+def test_scrape_and_discovery_previews_have_separate_sub_budgets(monkeypatch):
+    monkeypatch.setenv("TUBESPY_MAX_AD_PAGES_PER_RUN", "300")
+    monkeypatch.setenv("TUBESPY_MAX_PREVIEWS_PER_RUN", "50")
+    monkeypatch.setenv("TUBESPY_DISCOVERY_PREVIEWS_PER_RUN", "30")
+    C.reset_ad_pages()
+    assert C.previews_remaining("scrape") == 50 and C.previews_remaining("discovery") == 30
+    # the scrape spending its whole sub-cap does NOT touch discovery's
+    C._consume_previews(50, "scrape")
+    assert C.previews_remaining("scrape") == 0
+    assert C.previews_remaining("discovery") == 30          # discovery is untouched
+    C._consume_previews(30, "discovery")
+    assert C.previews_remaining("discovery") == 0
+    # both counted toward the one total Google budget
+    g = C.google_counts()
+    assert g["previews"] == 50 and g["discovery_previews"] == 30 and g["total"] == 80
+    assert C.ad_pages_remaining() == 300 - 80
+
+
+def test_discovery_previews_still_bounded_by_total_budget(monkeypatch):
+    monkeypatch.setenv("TUBESPY_MAX_AD_PAGES_PER_RUN", "300")
+    monkeypatch.setenv("TUBESPY_DISCOVERY_PREVIEWS_PER_RUN", "30")
+    C.reset_ad_pages()
+    C._consume_ad_pages(285)                                 # total budget nearly spent
+    assert C.previews_remaining("discovery") == 15          # 15 total left < 30 sub-cap
 
 
 def test_previews_remaining_is_bounded_by_the_total_budget(monkeypatch):

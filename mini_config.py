@@ -75,6 +75,10 @@ MAX_AD_PAGES_PER_RUN = int(os.environ.get("TUBESPY_MAX_AD_PAGES_PER_RUN", "300")
 # Google's block. They now run one at a time with a short random pause, count toward the
 # budget above, and have this own sub-cap. Concurrency/pause are configurable.
 MAX_PREVIEWS_PER_RUN = int(os.environ.get("TUBESPY_MAX_PREVIEWS_PER_RUN", "50"))
+# Discovery (Wednesday) has its OWN preview sub-budget, separate from the scrape's, so the
+# scrape can never starve it. Discovery runs BEFORE the scrape on discovery nights. Both
+# still count toward the one total Google budget above.
+DISCOVERY_PREVIEWS_PER_RUN = int(os.environ.get("TUBESPY_DISCOVERY_PREVIEWS_PER_RUN", "30"))
 PREVIEW_CONCURRENCY = int(os.environ.get("TUBESPY_PREVIEW_CONCURRENCY", "1"))
 PREVIEW_PAUSE_MIN = float(os.environ.get("TUBESPY_PREVIEW_PAUSE_MIN", "1.0"))
 PREVIEW_PAUSE_MAX = float(os.environ.get("TUBESPY_PREVIEW_PAUSE_MAX", "3.0"))

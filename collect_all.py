@@ -208,13 +208,13 @@ def note_rate_limit(label: str = "") -> None:
 # and ad detail pages. Previews also have their own sub-cap. When the total budget (or the
 # preview sub-cap) is spent, the scraper stops that work cleanly, keeps progress, and the
 # brand resumes next night. Night-wide (shared across brands), reset once per run. ---
-_google = {"listing": 0, "previews": 0, "ad_pages": 0}
+_google = {"listing": 0, "previews": 0, "discovery_previews": 0, "ad_pages": 0}
 
 
 def reset_ad_pages() -> None:
     """Reset the whole nightly Google-request budget (listing + previews + ad pages)."""
     global _google
-    _google = {"listing": 0, "previews": 0, "ad_pages": 0}
+    _google = {"listing": 0, "previews": 0, "discovery_previews": 0, "ad_pages": 0}
 
 
 def ad_pages_opened() -> int:
@@ -244,6 +244,15 @@ def _max_previews() -> int:
     return _env_int("TUBESPY_MAX_PREVIEWS_PER_RUN", "50")
 
 
+def _max_discovery_previews() -> int:
+    return _env_int("TUBESPY_DISCOVERY_PREVIEWS_PER_RUN", "30")
+
+
+# Scrape previews and discovery previews have SEPARATE sub-caps (so the scrape can never
+# starve discovery), but both still count toward the one total Google budget.
+_PREVIEW_KEY = {"scrape": "previews", "discovery": "discovery_previews"}
+
+
 def budget_remaining() -> int:
     """Total Google requests still allowed this run. 0 for the max means unlimited."""
     limit = _max_ad_pages()
@@ -255,11 +264,13 @@ def ad_pages_remaining() -> int:
     return budget_remaining()
 
 
-def previews_remaining() -> int:
-    """How many more preview downloads -- the smaller of the preview sub-cap and the total budget."""
+def previews_remaining(kind: str = "scrape") -> int:
+    """How many more preview downloads of this kind -- the smaller of its own sub-cap and
+    the total budget. kind='scrape' (default) or 'discovery', each with its own sub-cap."""
     rem = budget_remaining()
-    mp = _max_previews()
-    cap = (10 ** 9) if mp <= 0 else max(0, mp - _google["previews"])
+    mp = _max_discovery_previews() if kind == "discovery" else _max_previews()
+    used = _google[_PREVIEW_KEY[kind]]
+    cap = (10 ** 9) if mp <= 0 else max(0, mp - used)
     return min(rem, cap)
 
 
@@ -271,8 +282,8 @@ def _consume_listing(n: int) -> None:
     _google["listing"] += max(0, n)
 
 
-def _consume_previews(n: int) -> None:
-    _google["previews"] += max(0, n)
+def _consume_previews(n: int, kind: str = "scrape") -> None:
+    _google[_PREVIEW_KEY[kind]] += max(0, n)
 
 
 def _preview_concurrency() -> int:
@@ -311,7 +322,8 @@ def _max_ads_per_brand() -> int:
 
 
 async def resolve_preview_js(context, targets: dict[str, str], limit: int | None = None,
-                             landing_out: dict[str, str] | None = None, sleep=None) -> dict[str, list[str]]:
+                             landing_out: dict[str, str] | None = None, sleep=None,
+                             kind: str = "scrape") -> dict[str, list[str]]:
     """Fetch each creative's own preview script (it names the YouTube poster/video ID),
     ONE AT A TIME by default with a short random pause -- NOT a 4-wide burst, which is what
     tripped Google's 'unusual traffic' block (Xun Meng did ~462 in 3 minutes). Capped at
@@ -321,9 +333,9 @@ async def resolve_preview_js(context, targets: dict[str, str], limit: int | None
     also record {creative URL: landing domain} from the same bundle -- no extra fetch."""
     import random
     sleep = sleep or asyncio.sleep
-    budget = previews_remaining()
-    items = list(targets.items())[:budget]      # stop at the preview cap / total budget
-    _consume_previews(len(items))                # count every attempt toward the nightly budget
+    budget = previews_remaining(kind)
+    items = list(targets.items())[:budget]      # stop at this kind's preview cap / total budget
+    _consume_previews(len(items), kind)          # count every attempt toward the nightly budget
     conc = max(1, limit if limit is not None else _preview_concurrency())
     pmin, pmax = _preview_pause()
     sem = asyncio.Semaphore(conc)
