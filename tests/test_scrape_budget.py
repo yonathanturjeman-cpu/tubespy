@@ -86,6 +86,50 @@ def test_resolve_preview_js_is_serial_capped_and_counted(monkeypatch):
     assert inflight["max"] == 1                    # ONE at a time, never a 4-wide burst
 
 
+def test_preview_429_counts_toward_the_limit_and_stops_the_night(monkeypatch):
+    import pytest
+    monkeypatch.setenv("TUBESPY_MAX_429", "1")
+    monkeypatch.setenv("TUBESPY_MAX_PREVIEWS_PER_RUN", "50")
+    monkeypatch.setenv("TUBESPY_MAX_AD_PAGES_PER_RUN", "300")
+    C.reset_ad_pages(); C.reset_rate_limit()
+
+    class Resp:
+        status = 429
+        async def text(self): return ""
+    class Req:
+        async def get(self, js, timeout=0): return Resp()
+    class Ctx:
+        request = Req()
+
+    with pytest.raises(C.RateLimitExceeded):          # must NOT be swallowed by the retry
+        asyncio.run(C.resolve_preview_js(Ctx(), {"u": "js"}, sleep=_noop_sleep))
+
+
+def test_extract_one_counts_an_ad_page_when_it_opens(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setenv("TUBESPY_MAX_AD_PAGES_PER_RUN", "300")
+    monkeypatch.setattr(C.asyncio, "sleep", _noop_sleep)
+    C.reset_ad_pages()
+
+    class Page:
+        frames = []
+        def on(self, *a): pass
+        async def goto(self, *a, **k): return SimpleNamespace(status=200)
+        async def wait_for_timeout(self, *a): pass
+        def locator(self, *a): return self
+        async def evaluate_all(self, *a): return []
+        async def content(self): return "https://www.youtube.com/embed/abcdefghijk"
+        async def inner_text(self): return "Ad details"
+        async def close(self): pass
+    class Ctx:
+        async def new_page(self): return Page()
+
+    assert C.ad_pages_opened() == 0
+    asyncio.run(C.extract_one(Ctx(), "https://adstransparency.google.com/advertiser/AR15438241099155505153/creative/CR1",
+                              0, asyncio.Semaphore(1)))
+    assert C.ad_pages_opened() == 1                   # counted on the actual open, not when set aside
+
+
 def test_slugify_non_latin_names_get_stable_unique_folders():
     assert C.slugify("HONGKONG GOBLIN") == "hongkong-goblin"        # Latin names unchanged
     a = C.slugify("武汉市瑞旺丰商贸有限公司")

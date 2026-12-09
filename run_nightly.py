@@ -221,7 +221,7 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
     # budget before the scrape spends the shared total Google budget.
     if run_discovery and _time.monotonic() < deadline and lib_path.exists():
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True, executable_path=os.environ.get("CHROME_PATH"))
+            browser = await p.chromium.launch(headless=True, executable_path=mini_config.CHROME_PATH)
             context = await browser.new_context(locale="en-US")
             try:
                 report["discovery"] = await _discover_and_screen(context, store, lib_path, prio, now_local)
@@ -234,7 +234,7 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
 
     # 3) SCRAPE (one at a time, under the shared Google lock; stop the night on a block)
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, executable_path=os.environ.get("CHROME_PATH"))
+        browser = await p.chromium.launch(headless=True, executable_path=mini_config.CHROME_PATH)
         try:
             for brand in selected:
                 if _time.monotonic() >= deadline:
@@ -282,7 +282,7 @@ async def _run_async(now_local: datetime, deadline: float, dry_run: bool) -> dic
 
     # 4) BACKFILL (tiny slice, after the scrape)
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, executable_path=os.environ.get("CHROME_PATH"))
+        browser = await p.chromium.launch(headless=True, executable_path=mini_config.CHROME_PATH)
         context = await browser.new_context(locale="en-US")
         try:
             if _time.monotonic() < deadline and lib_path.exists():
@@ -433,6 +433,17 @@ def _priority_ids(store) -> set:
     return ids
 
 
+def _norm_name(name) -> str:
+    """A normalized brand name for matching the SAME company under a second advertiser ID
+    (almost-identical names, e.g. 'Xun Meng International Limited'). Lowercases, drops
+    punctuation and common company-form words/suffixes, collapses spaces."""
+    import re
+    n = re.sub(r"[^\w\s]", " ", (name or "").casefold())
+    n = re.sub(r"(有限公司|股份有限公司|集团)", " ", n)
+    n = re.sub(r"\b(co|ltd|limited|llc|inc|incorporated|holdings?|group|international|company|corp|corporation)\b", " ", n)
+    return re.sub(r"\s+", " ", n).strip()
+
+
 def _merge_discovery_candidates(pending, discovered, hot, known, in_scrape) -> list[dict]:
     """Merge candidates waiting in the store (over-limit or check-failed from prior
     nights) with freshly snowballed ones, de-duped by advertiser_id, dropping any we
@@ -510,6 +521,29 @@ async def _discover_and_screen(context, store, lib_path, prio, now_local) -> dic
             probes[aid] = {"probe_error": detail}
         finally:
             await pg.close()
+    # (4a / 4c) Never SEND a brand we already have to screening. A known advertiser can
+    # appear under a SECOND id with an almost-identical name (e.g. "Xun Meng International
+    # Limited"); the id-based exclusion at merge misses it, so match on the probed NAME too,
+    # and dedup candidates that share a normalized name (same company, different ids).
+    known_names = {_norm_name(b.get("name")) for b in store.list()}
+    known_names |= {_norm_name((a.get("advertiser") or {}).get("name")) for a in library.get("advertisers", [])}
+    known_names.discard("")
+    filtered, seen_names, dropped_known, dropped_dup = [], set(), [], []
+    for c in to_check:
+        nm = _norm_name(c.get("name"))
+        if nm and nm in known_names:
+            dropped_known.append(c["advertiser_id"]); continue        # already in our store (dup id)
+        if nm and nm in seen_names:
+            dropped_dup.append(c["advertiser_id"]); continue          # same company, second id
+        if nm:
+            seen_names.add(nm)
+        filtered.append(c)
+    if dropped_known or dropped_dup:
+        log.info("discovery: dropped %d already-in-store (dup-id) + %d same-name duplicates before screening: %s",
+                 len(dropped_known), len(dropped_dup), dropped_known + dropped_dup)
+        store.dequeue_discovery(dropped_known + dropped_dup)          # resolved -> leave the queue
+    to_check = filtered
+
     screened = screening.screen_candidates(to_check, lambda a: probes.get(a, {}),
                                            screening.classify_with_haiku, junk=junk,
                                            giant_skip=mini_config.GIANT_SKIP_IDS)

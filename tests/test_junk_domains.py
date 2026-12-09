@@ -26,14 +26,16 @@ def _adv(aid, *videos):
             "videos": [{"video_id": v, "landing_domain": d} for v, d in videos]}
 
 
-def test_shared_domain_across_advertisers_is_junk():
+def test_readable_shared_domain_is_not_junk_but_random_shared_is():
+    # A REAL landing page reused across our own related brands is NOT junk (this is the
+    # Xun Meng fix): sharing alone no longer flags a domain. A RANDOM shared domain still is.
     advs = [
-        _adv("AR1", ("a", "shared-xyz.com"), ("b", "ridge.com")),
-        _adv("AR2", ("c", "shared-xyz.com")),            # same domain, different advertiser
+        _adv("AR1", ("a", "neewthings.com"), ("b", "qatteeey.com")),
+        _adv("AR2", ("c", "neewthings.com"), ("d", "qatteeey.com")),   # both shared across advertisers
     ]
     junk = J.find_junk_domains(advs)
-    assert "shared-xyz.com" in junk
-    assert "ridge.com" not in junk                       # unique to one advertiser, real-looking
+    assert "neewthings.com" not in junk                  # readable + shared -> legit, kept
+    assert "qatteeey.com" in junk                        # random (q-not-u) -> junk
 
 
 def test_single_advertiser_realname_domain_is_not_junk():

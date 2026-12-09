@@ -11,11 +11,12 @@ A domain is junk when ANY of these hold (the three signals Henry asked for):
 
   1. Random-looking name        -- the registrable label reads like noise, not a
                                    word/brand (``looks_random``), e.g. 'qatteeey'.
-  2. Shared across advertisers   -- the same registrable domain is the landing
-                                   domain of >= ``min_shared`` DISTINCT advertisers.
-                                   A real brand owns its domain; a redirect network
-                                   reuses the same throwaway domains across unrelated
-                                   shells.
+  2. (RETIRED) Shared across advertisers -- "the same domain used by >= 2 advertisers"
+                                   is NO LONGER junk on its own: our related HK brands
+                                   (one operator) legitimately reuse REAL landing pages,
+                                   and flagging those mislabeled a known advertiser (Xun
+                                   Meng) as a junk site. A shared domain that is ALSO
+                                   random-looking is still caught by signal 1.
   3. Multiple domains per video  -- one video points at >= 2 distinct landing
                                    domains (a legit ad has ONE landing page). Both
                                    domains are flagged. Fed by a per-video
@@ -109,10 +110,14 @@ def find_junk_domains(advertisers: list[dict], *, min_shared: int = 2) -> set[st
                 junk |= doms
             for reg in doms:
                 domain_advs[reg].add(aid)
-    for reg, advs in domain_advs.items():
-        if len(advs) >= min_shared:                    # (2) shared across advertisers
-            junk.add(reg)
-        elif looks_random(reg.split(".")[0]):          # (1) random-looking name
+    for reg in domain_advs:
+        # Random-looking name -> junk (shared or not). Sharing ACROSS ADVERTISERS is NOT
+        # junk on its own: our related HK brands (GOBLIN / Xun Meng / AdTiger, one operator)
+        # legitimately reuse REAL landing pages like sstylehome.com, and the old
+        # "shared alone = junk" rule flagged those, so a known advertiser reached through
+        # one was mislabeled a junk site. Random throwaway redirects (qatteeey.com) are
+        # still caught by (1), and a video pointing at >= 2 domains is still caught by (3).
+        if looks_random(reg.split(".")[0]):
             junk.add(reg)
     return {d for d in junk if not own_brands.is_own_domain(d)}
 

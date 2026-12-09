@@ -71,6 +71,14 @@ def test_merge_discovery_candidates_prefers_pending_dedupes_and_excludes():
     assert next(c for c in out if c["advertiser_id"] == "ARwait")["source_domain"] == "w.com"
 
 
+def test_norm_name_matches_near_duplicate_company_names():
+    xun = R._norm_name("Xun Meng International Limited")
+    assert R._norm_name("Xun Meng International Ltd") == xun
+    assert R._norm_name("XUN MENG INTERNATIONAL CO., LIMITED") == xun     # same company, 2nd id
+    assert R._norm_name("瑞旺丰商贸有限公司") == R._norm_name("瑞旺丰商贸")    # CJK suffix dropped
+    assert R._norm_name("Acme Co") != R._norm_name("Beta Co")              # different companies
+
+
 def test_unread_for_brand_reads_pending_from_summary(tmp_path, monkeypatch):
     import collect_all
     monkeypatch.setattr(R.mini_config, "EXPORTS_DIR", tmp_path / "exports")

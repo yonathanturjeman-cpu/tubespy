@@ -63,6 +63,11 @@ RUN_WINDOW_END = os.environ.get("TUBESPY_WINDOW_END", "02:30")
 NIGHTLY_BUDGET_SECONDS = int(os.environ.get("TUBESPY_BUDGET_SECONDS", str(2 * 3600)))
 
 # --- Conservative scraping (a Google block hits the whole mini IP) ---
+# Use the REAL Google Chrome, like Liel's main branch. With no fallback, an unset
+# CHROME_PATH made run_nightly launch Playwright's BUNDLED Chromium (HeadlessChrome UA,
+# navigator.webdriver) -- which Google bot-flags and blocks after ~20 ad pages, while
+# Liel's real-Chrome runs open hundreds with no errors.
+CHROME_PATH = os.environ.get("CHROME_PATH", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 SCRAPE_CONCURRENCY = 1                 # one advertiser at a time
 # Max first-time (new) brand scrapes per night (D/I): 5 now; raise to 20 later.
 MAX_NEW_BRANDS_PER_RUN = int(os.environ.get("TUBESPY_MAX_NEW_PER_RUN", "5"))

@@ -359,11 +359,16 @@ async def resolve_preview_js(context, targets: dict[str, str], limit: int | None
                                 landing_out[url] = domain
                         return
                     if response.status == 429:
-                        note_rate_limit("preview_js")      # may raise RateLimitExceeded
+                        note_rate_limit("preview_js")      # counts toward the 429 limit; may stop the night
                         await sleep(10 * (attempt + 1))
                         continue
                     return
-                except Exception:
+                except RateLimitExceeded:
+                    raise                                  # night threshold reached -> stop everything
+                except Exception as exc:
+                    # A 429 can also arrive as an exception, not a 200-with-status; count it too.
+                    if "429" in str(exc) or "too many requests" in str(exc).lower():
+                        note_rate_limit("preview_js")      # may raise RateLimitExceeded (re-raised above)
                     await sleep(2 + attempt * 2)
 
     await asyncio.gather(*(one(url, js) for url, js in items))
@@ -547,6 +552,7 @@ async def extract_one(context, url: str, index: int, sem: asyncio.Semaphore) -> 
             observed: list[str] = []
             try:
                 page = await context.new_page()  # tab-open can fail under load; retry, don't crash the run
+                _consume_ad_pages(1)             # count an ad page when it actually opens (not when set aside)
                 page.on("request", lambda request: observed.append(request.url))
                 response = await page.goto(url, wait_until="domcontentloaded", timeout=75_000)
                 if response is None or response.status >= 400:
@@ -894,7 +900,8 @@ async def collect_advertiser(browser, item: dict[str, Any], concurrency: int, ma
         remaining = min(remaining, half)
     pending = pending_all[:remaining]
     truncated = len(pending) < len(pending_all)
-    _consume_ad_pages(len(pending))
+    # Ad pages are counted in extract_one WHEN A PAGE ACTUALLY OPENS, not here when they
+    # are set aside -- so a night stopped early (429/block) counts only what really opened.
     sem = asyncio.Semaphore(concurrency)
     tasks = [asyncio.create_task(extract_one(context, url, index, sem)) for index, url in pending]
     api_key = _youtube_api_key()
